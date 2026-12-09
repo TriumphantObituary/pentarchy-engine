@@ -1,104 +1,190 @@
 using System;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 
 namespace Pentarchy.Engine.Core.Memory;
 
 /// <summary>
-/// A fixed-size, contiguous block of raw binary memory representing a sector of world state.
-/// This acts as the physical, allocation-free clay for our stateless engine systems.
+/// A fixed-size, contiguous 1KB block of raw unmanaged memory representing a sector of world state.
+/// Acts as the physical, allocation-free substrate for Level 3/4 systems.
 /// </summary>
-/// <remarks>
-/// DESIGN JUSTIFICATION:
-/// Uses a 64-byte header aligned perfectly to modern CPU cache-line boundaries.
-/// By grouping tracking IDs, typology modes, and active slot bitmasks in the first 64 bytes, 
-/// the processor can pre-fetch allocation metadata instantly in a single memory clock cycle.
-/// </remarks>
-public sealed class MemoryPage
+public sealed unsafe class MemoryPage : IDisposable
 {
-    public const int PageSize = 1024; // 1KB Parametric Sandbox Page Size
-    public const int HeaderSize = 64; // Cache-line aligned layout track
-    public const int SlotSize = 32;   // Structural footprint for all primitives
-    public const int MaxSlots = (PageSize - HeaderSize) / SlotSize;
+    public const int PageSize = 1024;
+    public const int HeaderSize = 64;
+    public const int SlotSize = 32;
+    public const int MaxSlots = (PageSize - HeaderSize) / SlotSize; // 30 contiguous slots
 
-    private readonly byte[] _buffer;
+    private const int GenerationTableOffset = 20;   // Bytes 20..49: 30 x 1-byte slot ABA counters
+    private const int PageGenerationOffset = 50;  // Bytes 50..51: ushort page recycle epoch
 
-    public Memory<byte> Buffer => _buffer;
+    private readonly byte* _ptr;
+    private readonly bool _ownsMemory;
+    private bool _disposed;
 
-    // Bytes 00-07: Physical storage topology index tracked by the registry
-    public ulong PageTrackerId
+    public Span<byte> BufferSpan
     {
-        get => BinaryPrimitives.ReadUInt64LittleEndian(_buffer.AsSpan(0, 8));
-        set => BinaryPrimitives.WriteUInt64LittleEndian(_buffer.AsSpan(0, 8), value);
+        get
+        {
+            ThrowIfDisposed();
+            return new Span<byte>(_ptr, PageSize);
+        }
     }
-    
-    // Bytes 08-15: Full 64-bit logical entity handle (Supports 18.4 quintillion handles)
+
+    public ReadOnlySpan<byte> ReadOnlyBufferSpan
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return new ReadOnlySpan<byte>(_ptr, PageSize);
+        }
+    }
+
+    internal byte* RawPointer
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return _ptr;
+        }
+    }
+
+    // Bytes 00..03: 32-bit physical registry index
+    public uint PageId
+    {
+        get => BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlyBufferSpan.Slice(0, 4));
+        set => BinaryPrimitives.WriteUInt32LittleEndian(BufferSpan.Slice(0, 4), value);
+    }
+
+    // Bytes 04..11: Full 64-bit logical entity handle
     public ulong EntityId
     {
-        get => BinaryPrimitives.ReadUInt64LittleEndian(_buffer.AsSpan(8, 8));
-        set => BinaryPrimitives.WriteUInt64LittleEndian(_buffer.AsSpan(8, 8), value);
+        get => BinaryPrimitives.ReadUInt64LittleEndian(ReadOnlyBufferSpan.Slice(4, 8));
+        set => BinaryPrimitives.WriteUInt64LittleEndian(BufferSpan.Slice(4, 8), value);
+    }
+
+    // Bytes 12..15: Dense 30-bit active slot bitmask (1 = active, 0 = free)
+    public uint AllocationMask
+    {
+        get => BinaryPrimitives.ReadUInt32LittleEndian(ReadOnlyBufferSpan.Slice(12, 4));
+        private set => BinaryPrimitives.WriteUInt32LittleEndian(BufferSpan.Slice(12, 4), value);
     }
 
     // Byte 16: Structural Typology Mode (0 = Attribute, 1 = Metadata, 2 = Graph)
     public byte PageTypeMode
     {
-        get => _buffer[16];
-        set => _buffer[16] = value;
+        get => ReadOnlyBufferSpan[16];
+        set => BufferSpan[16] = value;
     }
 
-    // Bytes 17-20: Dense 32-bit allocation bitmask array tracking active (1) vs free (0) slots
-    public uint AllocationMask
+    // Bytes 17..19: Reserved alignment padding
+
+    // Bytes 50..51: 16-bit page generation counter (non-zero active epoch on recycle)
+    public ushort PageGeneration
     {
-        get => BinaryPrimitives.ReadUInt32LittleEndian(_buffer.AsSpan(17, 4));
-        private set => BinaryPrimitives.WriteUInt32LittleEndian(_buffer.AsSpan(17, 4), value);
+        get => BinaryPrimitives.ReadUInt16LittleEndian(ReadOnlyBufferSpan.Slice(PageGenerationOffset, 2));
+        internal set => BinaryPrimitives.WriteUInt16LittleEndian(BufferSpan.Slice(PageGenerationOffset, 2), value);
     }
 
-    public MemoryPage(ulong pageTrackerId, ulong entityId, byte pageTypeMode = 0)
+    public bool IsEmpty => AllocationMask == 0;
+
+    public MemoryPage(uint pageId, ulong entityId, byte pageTypeMode = 0)
     {
-        _buffer = new byte[PageSize];
-        PageTrackerId = pageTrackerId;
+        _ptr = (byte*)NativeMemory.AllocZeroed(PageSize);
+        _ownsMemory = true;
+        PageId = pageId;
         EntityId = entityId;
         PageTypeMode = pageTypeMode;
-        AllocationMask = 0; // Initialize perfectly pristine
+        PageGeneration = 1;
     }
 
-    /// <summary>
-    /// Commits a raw primitive payload to a specific slot and flips its allocation tracking bit to 1.
-    /// </summary>
+    internal MemoryPage(byte* externalPagePtr, uint pageId, ulong entityId, byte pageTypeMode = 0)
+    {
+        if (externalPagePtr == null)
+        {
+            throw new ArgumentNullException(nameof(externalPagePtr));
+        }
+
+        _ptr = externalPagePtr;
+        _ownsMemory = false;
+        PageId = pageId;
+        EntityId = entityId;
+        PageTypeMode = pageTypeMode;
+        if (PageGeneration == 0)
+        {
+            PageGeneration = 1;
+        }
+    }
+
+    public byte GetSlotGeneration(int slotIndex)
+    {
+        ValidateSlotIndex(slotIndex);
+        return ReadOnlyBufferSpan[GenerationTableOffset + slotIndex];
+    }
+
     public void AllocateSlot(int slotIndex, ReadOnlySpan<byte> data)
     {
         ValidateSlotIndex(slotIndex);
+        if (data.Length != SlotSize)
+        {
+            throw new ArgumentException($"Slot payload must be exactly {SlotSize} bytes.", nameof(data));
+        }
+
         int targetOffset = HeaderSize + (slotIndex * SlotSize);
+        Span<byte> span = BufferSpan;
+        data.CopyTo(span.Slice(targetOffset, SlotSize));
 
-        // Copy raw bits directly to calculated target offset slot bounds
-        data.CopyTo(_buffer.AsSpan(targetOffset, SlotSize));
-
-        // Flip tracking bit to active using bitwise OR
         AllocationMask |= (1U << slotIndex);
     }
 
-    /// <summary>
-    /// Flips an allocation tracking bit back to 0, immediately reclaiming the slot space.
-    /// </summary>
     public void FreeSlot(int slotIndex)
     {
         ValidateSlotIndex(slotIndex);
-        
-        // Clear the allocation tracking bit back to 0 using bitwise AND NOT
-        AllocationMask &= ~(1U << slotIndex);
+
+        if (IsSlotActive(slotIndex))
+        {
+            AllocationMask &= ~(1U << slotIndex);
+
+            int targetOffset = HeaderSize + (slotIndex * SlotSize);
+            BufferSpan.Slice(targetOffset, SlotSize).Clear();
+
+            Span<byte> span = BufferSpan;
+            span[GenerationTableOffset + slotIndex]++;
+        }
     }
 
-    /// <summary>
-    /// Checks the header allocation ledger to verify if a slot contains active data.
-    /// </summary>
+    internal void AdvancePageGenerationOnRecycle()
+    {
+        ushort next = (ushort)(PageGeneration + 1);
+        PageGeneration = next == 0 ? (ushort)1 : next;
+    }
+
     public bool IsSlotActive(int slotIndex)
     {
         ValidateSlotIndex(slotIndex);
         return (AllocationMask & (1U << slotIndex)) != 0;
     }
 
-    /// <summary>
-    /// Writes a contiguous chunk of bytes directly into an explicit, bounded layout offset.
-    /// </summary>
+    public Span<byte> GetSlotMutableSpan(int slotIndex)
+    {
+        ValidateSlotIndex(slotIndex);
+        int targetOffset = HeaderSize + (slotIndex * SlotSize);
+        return BufferSpan.Slice(targetOffset, SlotSize);
+    }
+
+    public ReadOnlySpan<byte> GetSlotReadOnlySpan(int slotIndex)
+    {
+        ValidateSlotIndex(slotIndex);
+        int targetOffset = HeaderSize + (slotIndex * SlotSize);
+        return ReadOnlyBufferSpan.Slice(targetOffset, SlotSize);
+    }
+
+    public void CopyFrom(MemoryPage source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        source.ReadOnlyBufferSpan.CopyTo(BufferSpan);
+    }
+
     public void Write(int offset, ReadOnlySpan<byte> data)
     {
         if (offset < HeaderSize || offset + data.Length > PageSize)
@@ -106,13 +192,9 @@ public sealed class MemoryPage
             throw new ArgumentOutOfRangeException(nameof(offset), "Write operation violates physical page space guardrails.");
         }
 
-        // Bound destination span to the exact incoming length to protect neighboring layout segments
-        data.CopyTo(_buffer.AsSpan(offset, data.Length));
+        data.CopyTo(BufferSpan.Slice(offset, data.Length));
     }
 
-    /// <summary>
-    /// Slices a contiguous view of bytes out of the page without creating managed object allocations.
-    /// </summary>
     public ReadOnlySpan<byte> Read(int offset, int length)
     {
         if (offset < HeaderSize || offset + length > PageSize)
@@ -120,7 +202,21 @@ public sealed class MemoryPage
             throw new ArgumentOutOfRangeException(nameof(offset), "Read operation violates physical page space guardrails.");
         }
 
-        return _buffer.AsSpan(offset, length);
+        return ReadOnlyBufferSpan.Slice(offset, length);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        if (_ownsMemory && _ptr != null)
+        {
+            NativeMemory.Free(_ptr);
+        }
     }
 
     private void ValidateSlotIndex(int slotIndex)
@@ -129,5 +225,10 @@ public sealed class MemoryPage
         {
             throw new ArgumentOutOfRangeException(nameof(slotIndex), $"Slot index must be between 0 and {MaxSlots - 1}.");
         }
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 }

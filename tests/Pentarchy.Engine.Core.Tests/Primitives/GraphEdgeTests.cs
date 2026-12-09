@@ -6,23 +6,21 @@ namespace Pentarchy.Engine.Core.Tests.Primitives;
 
 /// <summary>
 /// Execution validation suite for the GraphEdge relational primitive.
-/// Enforces layout-boundary compliance, zero-allocation serialization, and flag-bitfield purity.
+/// Enforces layout-boundary compliance, zero-allocation serialization, boundary values,
+/// and flag-bitfield purity.
 /// </summary>
 public class GraphEdgeTests
 {
     [Fact]
     public void Constructor_Should_CorrectlyAssignProperties()
     {
-        // Arrange
         ulong expectedSource = 500;
         ulong expectedDest = 600;
         double expectedCost = 12.34;
         uint expectedFlags = 7;
 
-        // Act
         GraphEdge edge = new GraphEdge(expectedSource, expectedDest, expectedCost, expectedFlags);
 
-        // Assert
         Assert.Equal(expectedSource, edge.SourceNodeId);
         Assert.Equal(expectedDest, edge.DestinationNodeId);
         Assert.Equal(expectedCost, edge.TraversalCost);
@@ -32,7 +30,6 @@ public class GraphEdgeTests
     [Fact]
     public void Serialization_RoundTrip_Should_MaintainPerfectPrecisionBypassingHeap()
     {
-        // Arrange
         ulong expectedSource = 1001;
         ulong expectedDest = 2002;
         double expectedCost = 54.321;
@@ -41,11 +38,9 @@ public class GraphEdgeTests
         GraphEdge originalEdge = new GraphEdge(expectedSource, expectedDest, expectedCost, expectedFlags);
         Span<byte> preAllocatedBuffer = stackalloc byte[GraphEdge.SizeInBytes];
 
-        // Act
         originalEdge.Serialize(preAllocatedBuffer);
         GraphEdge rehydratedEdge = GraphEdge.Deserialize(preAllocatedBuffer);
 
-        // Assert
         Assert.Equal(expectedSource, rehydratedEdge.SourceNodeId);
         Assert.Equal(expectedDest, rehydratedEdge.DestinationNodeId);
         Assert.Equal(expectedCost, rehydratedEdge.TraversalCost);
@@ -53,41 +48,58 @@ public class GraphEdgeTests
         Assert.Equal(originalEdge, rehydratedEdge);
     }
 
+    [Theory]
+    [InlineData(0UL, ulong.MaxValue, -0.0, 0u)]
+    [InlineData(ulong.MaxValue, 0UL, double.NaN, uint.MaxValue)]
+    [InlineData(123456789UL, 987654321UL, double.PositiveInfinity, 0x80000000u)]
+    [InlineData(1UL, 2UL, double.NegativeInfinity, 0x0000FFFFu)]
+    public void Serialization_RoundTrip_Should_PreserveExtremeBoundaryValues(
+        ulong source,
+        ulong dest,
+        double cost,
+        uint flags)
+    {
+        // L2-EC-028: Verify extreme 64-bit node IDs, non-finite costs, and full 32-bit flag masks
+        GraphEdge original = new GraphEdge(source, dest, cost, flags);
+        Span<byte> buffer = stackalloc byte[GraphEdge.SizeInBytes];
+
+        original.Serialize(buffer);
+        GraphEdge rehydrated = GraphEdge.Deserialize(buffer);
+
+        Assert.Equal(original.SourceNodeId, rehydrated.SourceNodeId);
+        Assert.Equal(original.DestinationNodeId, rehydrated.DestinationNodeId);
+        Assert.Equal(
+            BitConverter.DoubleToUInt64Bits(original.TraversalCost),
+            BitConverter.DoubleToUInt64Bits(rehydrated.TraversalCost));
+        Assert.Equal(original.Flags, rehydrated.Flags);
+    }
+
     [Fact]
     public void Serialize_Should_ThrowArgumentException_When_BufferIsTooSmall()
     {
-        // Arrange
         GraphEdge edge = new GraphEdge(1, 2, 1.0, 0);
-        byte[] invalidSmallBuffer = new byte[31]; // 1 byte short of the structural 32B wall
+        byte[] invalidSmallBuffer = new byte[31];
 
-        // Act & Assert
         Assert.Throws<ArgumentException>(() => edge.Serialize(invalidSmallBuffer));
     }
 
     [Fact]
     public void Deserialize_Should_ThrowArgumentException_When_BufferLengthIsIncorrect()
     {
-        // Arrange
-        byte[] invalidBuffer = new byte[33]; // Overflow boundary
+        byte[] invalidBuffer = new byte[33];
 
-        // Act & Assert
         Assert.Throws<ArgumentException>(() => GraphEdge.Deserialize(invalidBuffer));
     }
 
     [Fact]
     public void Serialize_Should_CleanlySanitizeTrailingPadding()
     {
-        // Arrange
         GraphEdge edge = new GraphEdge(10, 20, 5.5, 42);
         Span<byte> buffer = stackalloc byte[GraphEdge.SizeInBytes];
-        
-        // Intentionally pollute the destination padding area (Bytes 28-31) with garbage values
         buffer.Slice(28, 4).Fill(0xFF);
 
-        // Act
         edge.Serialize(buffer);
 
-        // Assert - Verify that padding bytes 28-31 were explicitly zeroed out during serialization
         for (int i = 28; i < 32; i++)
         {
             Assert.Equal(0x00, buffer[i]);
@@ -97,17 +109,14 @@ public class GraphEdgeTests
     [Fact]
     public void BitmaskFlags_Should_CombineAndEvaluateCorrectly()
     {
-        // Arrange - Define multi-flag bits using standard shift mechanics
         uint flagIsWaterPath = 1 << 0;  // 1
         uint flagIsDangerous = 1 << 1;  // 2
         uint flagRequiresKey = 1 << 2;  // 4
 
         uint activeFlags = flagIsWaterPath | flagRequiresKey;
 
-        // Act
         GraphEdge edge = new GraphEdge(1, 2, 10.0, activeFlags);
 
-        // Assert - Verify status switches using bitwise AND operations
         Assert.True((edge.Flags & flagIsWaterPath) != 0, "Water path flag should be active.");
         Assert.True((edge.Flags & flagRequiresKey) != 0, "Requires key flag should be active.");
         Assert.False((edge.Flags & flagIsDangerous) != 0, "Dangerous path flag should remain inactive.");
@@ -116,12 +125,10 @@ public class GraphEdgeTests
     [Fact]
     public void EqualityOverloads_Should_VerifyByValueWithoutBoxing()
     {
-        // Arrange
         GraphEdge edgeA = new GraphEdge(10, 20, 1.5, 0);
         GraphEdge edgeB = new GraphEdge(10, 20, 1.5, 0);
         GraphEdge edgeC = new GraphEdge(10, 99, 1.5, 0);
 
-        // Act & Assert
         Assert.True(edgeA == edgeB);
         Assert.False(edgeA == edgeC);
         Assert.True(edgeA != edgeC);

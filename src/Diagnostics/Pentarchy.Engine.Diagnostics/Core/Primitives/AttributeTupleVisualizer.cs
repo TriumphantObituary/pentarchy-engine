@@ -11,8 +11,11 @@ public static class AttributeTupleVisualizer
 {
     public static string Render(AttributeTuple attribute)
     {
+        string key = attribute.Key ?? string.Empty;
+        int keyByteCount = Encoding.UTF8.GetByteCount(key);
+
         StringBuilder sb = new();
-        sb.AppendLine($"[AttributeTuple] '{attribute.Key}'");
+        sb.AppendLine($"[AttributeTuple] '{key}' ({keyByteCount}/24 key bytes)");
         sb.AppendLine($"  Value: {attribute.Value}");
         sb.Append(InspectIEEE754Double(attribute.Value));
         return sb.ToString();

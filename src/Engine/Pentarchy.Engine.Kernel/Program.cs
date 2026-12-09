@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Text;
 using Pentarchy.Engine.Core.Memory;
 using Pentarchy.Engine.Core.Primitives;
 using Pentarchy.Engine.Diagnostics.Memory;
@@ -12,53 +13,62 @@ internal class Program
     {
         Console.WriteLine("=============================================================================");
         Console.WriteLine("   PENTARCHY ENGINE CORE MALLEABLE RUNTIME DEPLOYMENT");
-        Console.WriteLine("   RUNNING ZERO-ALLOCATION COORDINTATION AND DIAGNOSTIC MATRIX");
+        Console.WriteLine("   RUNNING HARDENED LEVEL 2 COORDINATION & DIAGNOSTIC MATRIX");
         Console.WriteLine("=============================================================================\n");
+
+        const int totalProjectedPages = 3;
+
+        using WorldStateRegistry registry = new WorldStateRegistry(pageCount: totalProjectedPages);
+        using WorldStateRegistry standbyRegistry = new WorldStateRegistry(pageCount: totalProjectedPages);
+        using UnmanagedBlobArena blobArena = new UnmanagedBlobArena(UnmanagedBlobArena.DefaultMultiTierConfig(blocksPerTier: 32));
 
         // ---------------------------------------------------------------------
         // STAGE 1: REGISTRY INITIALIZATION & TYPOLOGY PROVISIONING
         // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 1] Allocating Flat Cache-Aligned Registry Matrix Fields...");
-        
-        int totalProjectedPages = 3;
-        WorldStateRegistry registry = new WorldStateRegistry(pageCount: totalProjectedPages);
+        Console.WriteLine("[STAGE 1] Provisioning Contiguous Native Registry & Typology Lanes...");
 
-        // Provision specific, type-safe data lanes using Page Typology Isolation
-        registry.AssignPageToEntity(pageIndex: 0, entityId: 101, pageTypeMode: 0); // Page 0: Quantitative Attributes
-        registry.AssignPageToEntity(pageIndex: 1, entityId: 101, pageTypeMode: 1); // Page 1: Qualitative Tags
-        registry.AssignPageToEntity(pageIndex: 2, entityId: 202, pageTypeMode: 2); // Page 2: Relational Graph Edges
+        registry.AssignPageToEntity(pageId: 0, entityId: 101, pageTypeMode: 0); // Mode 0: Quantitative Attributes
+        registry.AssignPageToEntity(pageId: 1, entityId: 101, pageTypeMode: 1); // Mode 1: Qualitative Tags
+        registry.AssignPageToEntity(pageId: 2, entityId: 202, pageTypeMode: 2); // Mode 2: Relational Graph Edges
 
-        Console.WriteLine("  -> Registry pipelines initialized and mapped cleanly.\n");
+        Console.WriteLine($"  -> Registry initialized ({registry.Capacity} pages, {registry.AvailablePages} free).\n");
 
         // ---------------------------------------------------------------------
-        // STAGE 2: STUCTURAL SIMULATION PAYLOAD MATERIALIZATION
+        // STAGE 2: STRUCTURAL SIMULATION PAYLOAD MATERIALIZATION & SLOT ROLLBACK
         // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 2] Streaming Polymorphic Primitive Fields Into Memory Slots...");
+        Console.WriteLine("[STAGE 2] Materializing Primitives & Demonstrating Surgical Slot Rollback...");
 
-        // 1. Commit Quantitative Attributes into Page 0 (Mode 0)
-        registry.CommitAttribute(pageIndex: 0, slotIndex: 0, new AttributeTuple("U1_PositionX", 42.0));
-        registry.CommitAttribute(pageIndex: 0, slotIndex: 1, new AttributeTuple("U1_PositionY", 108.5));
-        registry.CommitAttribute(pageIndex: 0, slotIndex: 2, new AttributeTuple("U1_Health",    100.0));
-        registry.CommitAttribute(pageIndex: 0, slotIndex: 29, new AttributeTuple("U1_DeepCore",  777.7)); // Max slot limit edge
+        registry.CommitAttribute(pageId: 0, slotIndex: 0, new AttributeTuple("U1_PositionX", 42.0));
+        registry.CommitAttribute(pageId: 0, slotIndex: 1, new AttributeTuple("U1_PositionY", 108.5));
+        registry.CommitAttribute(pageId: 0, slotIndex: 2, new AttributeTuple("U1_Health",    100.0));
+        registry.CommitAttribute(pageId: 0, slotIndex: 29, new AttributeTuple("U1_DeepCore",  777.7));
 
-        // 2. Commit Qualitative Metadata Tags into Page 1 (Mode 1)
-        registry.CommitTag(pageIndex: 1, slotIndex: 0, new MetadataTag("Faction:Vanguard"));
-        registry.CommitTag(pageIndex: 1, slotIndex: 1, new MetadataTag("Status:Poisoned"));
-        registry.CommitTag(pageIndex: 1, slotIndex: 5, new MetadataTag("💀💀💀")); // Complex multi-byte validation
+        registry.CommitTag(pageId: 1, slotIndex: 0, new MetadataTag("Faction:Vanguard"));
+        registry.CommitTag(pageId: 1, slotIndex: 1, new MetadataTag("Status:Poisoned"));
+        registry.CommitTag(pageId: 1, slotIndex: 5, new MetadataTag("💀💀💀"));
 
-        // 3. Commit Relational Graph Spatial Edges into Page 2 (Mode 2)
-        registry.CommitEdge(pageIndex: 2, slotIndex: 0, new GraphEdge(sourceNodeId: 1001, destinationNodeId: 2002, traversalCost: 54.321, flags: 3));
+        registry.CommitEdge(pageId: 2, slotIndex: 0, new GraphEdge(sourceNodeId: 1001, destinationNodeId: 2002, traversalCost: 54.321, flags: 3));
 
-        Console.WriteLine("  -> Materialization completed with zero runtime heap generation pools.\n");
+        // Demonstrate surgical 32-byte slot rollback (L2-EC-009)
+        MemoryPage page0 = registry.GetPage(0);
+        Span<byte> slot2Snapshot = stackalloc byte[MemoryPage.SlotSize];
+        page0.GetSlotReadOnlySpan(2).CopyTo(slot2Snapshot);
+
+        page0.GetSlotMutableSpan(2).Fill(0xEE); // Simulated rogue write
+        slot2Snapshot.CopyTo(page0.GetSlotMutableSpan(2)); // Surgical restore
+        registry.MarkDirty(0);
+
+        AttributeTuple restoredHealth = registry.FetchAttribute(pageId: 0, slotIndex: 2);
+        Console.WriteLine($"  -> Slot 2 rolled back cleanly: {restoredHealth.Key} = {restoredHealth.Value}\n");
 
         // ---------------------------------------------------------------------
-        // STAGE 3: INTERCEPT BOUNDARY PROTECTION VIOLATIONS
+        // STAGE 3: INTERCEPT BOUNDARY PROTECTION & GENERATION CHECKS
         // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 3] Testing Registry Protection Guard Shrouds...");
+        Console.WriteLine("[STAGE 3] Verifying Protection Guardrails, Non-Mutating TryFetch & ABA Checks...");
+
         try
         {
-            // Typology Cross-Contamination Intrusion Attempt: Write a text tag onto an Attribute page
-            registry.CommitTag(pageIndex: 0, slotIndex: 4, new MetadataTag("Intrusion:Failed"));
+            registry.CommitTag(pageId: 0, slotIndex: 4, new MetadataTag("Intrusion:Failed"));
         }
         catch (InvalidOperationException ex)
         {
@@ -67,56 +77,87 @@ internal class Program
 
         try
         {
-            // Unallocated Read Deflection Attempt: Read from a tracking slot that hasn't been active
-            _ = registry.FetchAttribute(pageIndex: 0, slotIndex: 15);
+            _ = registry.FetchAttribute(pageId: 0, slotIndex: 15);
         }
         catch (InvalidOperationException ex)
         {
-            Console.WriteLine($"  └─ [GUARD CATCH] Unallocated Memory Access Intercepted: {ex.Message}\n");
+            Console.WriteLine($"  ├─ [GUARD CATCH] Unallocated Memory Access Intercepted: {ex.Message}");
         }
+
+        // Non-mutating probe on vacant slot (L2-EC-023)
+        bool vacantHit = registry.TryFetchAttribute(pageId: 0, slotIndex: 15, out _);
+        Console.WriteLine($"  ├─ [NON-MUTATING PROBE] TryFetchAttribute on vacant slot 15 returned: {vacantHit}");
+
+        // Generation-checked commit using an intentionally stale slot generation (L2-EC-002 / L2-EC-005)
+        ushort currentPageGen = page0.PageGeneration;
+        byte staleSlotGen = (byte)(page0.GetSlotGeneration(0) + 1);
+        bool staleCommitAccepted = registry.TryCommitAttribute(
+            pageId: 0,
+            slotIndex: 0,
+            expectedPageGeneration: currentPageGen,
+            expectedSlotGeneration: staleSlotGen,
+            attribute: new AttributeTuple("U1_PositionX", 9999.0));
+        Console.WriteLine($"  └─ [GENERATION CHECK] Stale generation commit rejected (accepted={staleCommitAccepted})\n");
 
         // ---------------------------------------------------------------------
         // STAGE 4: ADVANCED DIAGNOSTICS & TELEMETRY VISUALIZATION
         // ---------------------------------------------------------------------
         Console.WriteLine("[STAGE 4] Executing Diagnostics & Structural Extrusion Lenses:\n");
 
-        // 1. Macro Schematic Topology Dashboard
         Console.WriteLine(WorldStateRegistryVisualizer.RenderRegistryDashboard(registry, totalProjectedPages));
 
-        // 2. Atomic Primitive Value Introspections
-        AttributeTuple sampledAttr = registry.FetchAttribute(pageIndex: 0, slotIndex: 1);
-        Console.WriteLine("--- ATOMIC INTROSPECTION LENS: QUANTITATIVE ATTRIBUTE ---");
-        Console.WriteLine(AttributeTupleVisualizer.Render(sampledAttr));
+        if (registry.TryFetchAttribute(pageId: 0, slotIndex: 1, out AttributeTuple sampledAttr))
+        {
+            Console.WriteLine("--- ATOMIC INTROSPECTION LENS: QUANTITATIVE ATTRIBUTE ---");
+            Console.WriteLine(AttributeTupleVisualizer.Render(sampledAttr));
+        }
 
-        MetadataTag sampledTag = registry.FetchTag(pageIndex: 1, slotIndex: 5);
-        Console.WriteLine("--- ATOMIC INTROSPECTION LENS: QUALITATIVE TAG METRICS ---");
-        Console.WriteLine(MetadataTagVisualizer.Render(sampledTag));
+        if (registry.TryFetchTag(pageId: 1, slotIndex: 5, out MetadataTag sampledTag))
+        {
+            Console.WriteLine("--- ATOMIC INTROSPECTION LENS: QUALITATIVE TAG METRICS ---");
+            Console.WriteLine(MetadataTagVisualizer.Render(sampledTag));
+        }
 
-        GraphEdge sampledEdge = registry.FetchEdge(pageIndex: 2, slotIndex: 0);
-        Console.WriteLine("--- ATOMIC INTROSPECTION LENS: RELATIONAL GRAPH EDGE ---");
-        Console.WriteLine(GraphEdgeVisualizer.Render(sampledEdge));
+        if (registry.TryFetchEdge(pageId: 2, slotIndex: 0, out GraphEdge sampledEdge))
+        {
+            Console.WriteLine("--- ATOMIC INTROSPECTION LENS: RELATIONAL GRAPH EDGE ---");
+            Console.WriteLine(GraphEdgeVisualizer.Render(sampledEdge));
+        }
 
-        // 3. Consolidated Memory Page Allocation Density Layout Tracks
         Console.WriteLine("--- REGISTRY DETAILED TRACK ALLOCATION: PAGE 00 ---");
-        Console.WriteLine(MemoryPageVisualizer.RenderPageAllocationGrid(registry, pageIndex: 0));
+        Console.WriteLine(MemoryPageVisualizer.RenderPageAllocationGrid(registry, pageId: 0));
 
         Console.WriteLine("--- REGISTRY DETAILED TRACK ALLOCATION: PAGE 01 ---");
-        Console.WriteLine(MemoryPageVisualizer.RenderPageAllocationGrid(registry, pageIndex: 1));
+        Console.WriteLine(MemoryPageVisualizer.RenderPageAllocationGrid(registry, pageId: 1));
 
-        // 4. Low-Level Hex Dump Verification (Surgically reading out header + slot 0 metadata)
-        // Header space is 64 bytes. Slot 0 is 32 bytes. Scanning 112 bytes captures both clean.
-        Console.WriteLine("--- RAW BINARY MEMORY INTRUSION EXTENSION MAP (PAGE 00 FIRST 112B) ---");
-        // Pull out Page 0 through an internal tracking allocation loop simulation or extraction window 
-        // to pass directly down to the lower level page buffer visualizer
-        // For raw binary dump illustration, we verify via runtime offset extraction:
-        // We will output a slice layout showing our Little-Endian mapping configuration structures live:
-        // (For tracking page dumps, passing an isolated simulation memory block matches our test specifications)
-        MemoryPage extractionPage = new MemoryPage(pageTrackerId: 7, entityId: 101, pageTypeMode: 0);
-        Span<byte> tempScratch = stackalloc byte[MemoryPage.SlotSize];
-        sampledAttr.Serialize(tempScratch);
-        extractionPage.AllocateSlot(0, tempScratch); // Populate local simulation page matching original properties
-        
-        Console.WriteLine(MemoryPageVisualizer.RenderPageDump(extractionPage, offsetStart: 0, bytesToScan: 112));
+        Console.WriteLine("--- RAW BINARY MEMORY INTRUSION EXTENSION MAP (LIVE PAGE 00 FIRST 128B) ---");
+        Console.WriteLine(MemoryPageVisualizer.RenderPageDump(page0, offsetStart: 0, bytesToScan: 128));
+
+        // ---------------------------------------------------------------------
+        // STAGE 5: MULTI-TIER BLOB ARENA, ABA REUSE & DOUBLE-BUFFER SYNC
+        // ---------------------------------------------------------------------
+        Console.WriteLine("[STAGE 5] Verifying Multi-Tier Blob Arena, ABA Invalidation & Buffer Sync...");
+
+        byte[] smallPayload = Encoding.UTF8.GetBytes("Short waypoint note");
+        byte[] mediumPayload = new byte[400];
+        mediumPayload.AsSpan().Fill(0x41); // Routes to 1024B tier
+
+        BlobHandle staleHandle = blobArena.Allocate(smallPayload);
+        BlobHandle mediumHandle = blobArena.Allocate(mediumPayload);
+
+        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderArenaSummary(blobArena));
+        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderHandleInspection(blobArena, staleHandle));
+        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderHandleInspection(blobArena, mediumHandle));
+
+        // Free staleHandle and reallocate to verify generation bump invalidates old handle
+        blobArena.Free(staleHandle);
+        BlobHandle reusedHandle = blobArena.Allocate(Encoding.UTF8.GetBytes("Fresh payload in reclaimed block"));
+        Console.WriteLine($"  ├─ [BLOB REUSE] Reused handle Gen={reusedHandle.Generation}; stale handle status:");
+        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderHandleInspection(blobArena, staleHandle));
+
+        standbyRegistry.SyncDirtyPagesFrom(registry);
+        AttributeTuple syncedAttr = standbyRegistry.FetchAttribute(pageId: 0, slotIndex: 29);
+        Console.WriteLine($"  └─ [BUFFER SYNC] Standby Registry synchronized cleanly: {syncedAttr.Key} = {syncedAttr.Value}\n");
 
         Console.WriteLine("=============================================================================");
         Console.WriteLine("   DIAGNOSTIC RUN COMPLETE: SYSTEM INVARIANTS SOUND");
