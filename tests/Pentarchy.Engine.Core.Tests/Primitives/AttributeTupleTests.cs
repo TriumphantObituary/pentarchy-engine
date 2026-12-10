@@ -109,4 +109,43 @@ public class AttributeTupleTests
 
         Assert.Throws<ArgumentException>(() => AttributeTuple.Deserialize(invalidBuffer));
     }
+
+    [Fact]
+    public void DefaultStruct_Should_SerializeAndDeserializeSafely()
+    {
+        AttributeTuple defaultTuple = default;
+        Span<byte> buffer = stackalloc byte[AttributeTuple.SizeInBytes];
+
+        Assert.Equal(string.Empty, defaultTuple.Key);
+        Assert.True(defaultTuple.TrySerialize(buffer));
+        Assert.True(AttributeTuple.TryDeserialize(buffer, out AttributeTuple rehydrated));
+        Assert.Equal(defaultTuple, rehydrated);
+    }
+
+    [Fact]
+    public void Constructor_Should_RejectEmbeddedNullCharacter()
+    {
+        Assert.Throws<ArgumentException>(() => new AttributeTuple("Bad\0Key", 1.0));
+    }
+
+    [Fact]
+    public void Deserialize_Should_RejectInvalidUtf8Bytes()
+    {
+        Span<byte> corrupted = stackalloc byte[AttributeTuple.SizeInBytes];
+        corrupted.Clear();
+        corrupted[0] = 0xFF; // Invalid UTF-8 byte
+
+        Assert.False(AttributeTuple.TryDeserialize(corrupted, out _));
+        byte[] corruptedBytes = corrupted.ToArray();
+        Assert.Throws<System.Text.DecoderFallbackException>(() => AttributeTuple.Deserialize(corruptedBytes));
+    }
+
+    [Fact]
+    public void TrySerialize_Should_ReturnFalse_When_BufferTooSmall()
+    {
+        AttributeTuple tuple = new AttributeTuple("HP", 42.0);
+        Span<byte> shortBuffer = stackalloc byte[AttributeTuple.SizeInBytes - 1];
+
+        Assert.False(tuple.TrySerialize(shortBuffer));
+    }
 }

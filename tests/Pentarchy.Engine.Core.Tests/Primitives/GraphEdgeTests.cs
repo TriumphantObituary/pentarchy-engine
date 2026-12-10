@@ -136,4 +136,19 @@ public class GraphEdgeTests
         Assert.False(edgeA.Equals(edgeC));
         Assert.Equal(edgeA.GetHashCode(), edgeB.GetHashCode());
     }
+
+    [Fact]
+    public void TrySerializeAndTryDeserialize_Should_RespectBufferSizes()
+    {
+        GraphEdge edge = new GraphEdge(10, 20, 3.5, 9);
+        Span<byte> shortBuffer = stackalloc byte[GraphEdge.SizeInBytes - 1];
+        Span<byte> validBuffer = stackalloc byte[GraphEdge.SizeInBytes];
+
+        Assert.False(edge.TrySerialize(shortBuffer));
+        Assert.False(GraphEdge.TryDeserialize(shortBuffer, out _));
+
+        Assert.True(edge.TrySerialize(validBuffer));
+        Assert.True(GraphEdge.TryDeserialize(validBuffer, out GraphEdge rehydrated));
+        Assert.Equal(edge, rehydrated);
+    }
 }

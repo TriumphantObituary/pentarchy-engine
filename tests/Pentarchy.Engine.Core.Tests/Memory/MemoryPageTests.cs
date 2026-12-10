@@ -205,4 +205,26 @@ public class MemoryPageTests
 
         Assert.Equal(capturedGeneration, page.GetSlotGeneration(0));
     }
+
+    [Fact]
+    public void Page_Should_BeCacheLineAlignedAndSupportBitmaskSlotDiscoveryAndClear()
+    {
+        using var page = new MemoryPage(0, 1, 0);
+        Assert.True(page.IsCacheLineAligned);
+
+        Span<byte> data = stackalloc byte[MemoryPage.SlotSize];
+        data.Fill(0xAB);
+
+        Assert.True(page.TryFindFreeSlot(out int firstFree));
+        Assert.Equal(0, firstFree);
+        page.AllocateSlot(0, data);
+
+        Assert.True(page.TryFindFreeSlot(out int secondFree));
+        Assert.Equal(1, secondFree);
+
+        page.ClearAllSlots();
+        Assert.True(page.IsEmpty);
+        Assert.Equal(1, page.GetSlotGeneration(0));
+        Assert.Equal(0, page.GetSlotGeneration(1));
+    }
 }

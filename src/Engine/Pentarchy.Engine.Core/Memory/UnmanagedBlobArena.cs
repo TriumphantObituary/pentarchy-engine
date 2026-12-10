@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 
 namespace Pentarchy.Engine.Core.Memory;
@@ -79,6 +80,7 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
     {
         public readonly int BlockSize;
         public readonly int BlockCount;
+        public readonly AlignedNativeSlab Slab;
         public readonly byte* SlabPtr;
         public readonly ushort[] Generations;
         public readonly uint[] FreeBlocks;
@@ -92,7 +94,8 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
             BlockCount = blockCount;
 
             nuint totalBytes = checked((nuint)blockSize * (nuint)blockCount);
-            SlabPtr = (byte*)NativeMemory.AllocZeroed(totalBytes);
+            Slab = new AlignedNativeSlab(totalBytes, AlignedNativeSlab.CacheLineSize);
+            SlabPtr = Slab.Pointer;
             Generations = new ushort[blockCount];
             FreeBlocks = new uint[blockCount];
             FreeTop = blockCount;
@@ -112,14 +115,15 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
             }
 
             _disposed = true;
-            if (SlabPtr != null)
-            {
-                NativeMemory.Free(SlabPtr);
-            }
+            Slab.Dispose();
         }
     }
 
+    private readonly record struct RetiredBlob(BlobHandle Handle, ulong RetiredEpoch);
+
     private readonly SlabTier[] _tiers;
+    private readonly Queue<RetiredBlob> _retiredQueue = new(64);
+    private readonly object _retireLock = new();
     private bool _disposed;
 
     public int BlockSize => _tiers[0].BlockSize;
@@ -154,7 +158,40 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
         }
     }
 
+    public int PendingRetirementCount
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            lock (_retireLock)
+            {
+                return _retiredQueue.Count;
+            }
+        }
+    }
+
     public int MaxPayloadSize => _tiers[^1].BlockSize;
+
+    public bool IsCacheLineAligned
+    {
+        get
+        {
+            if (_disposed)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < _tiers.Length; i++)
+            {
+                if (!_tiers[i].Slab.IsAligned64)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+    }
 
     /// <summary>
     /// Creates a single-tier arena for backwards compatibility and strict single-block tests.
@@ -227,13 +264,52 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
                 nameof(payload));
         }
 
-        SlabTier tier = _tiers[tierIndex];
+        if (!TryAllocateInTier(_tiers[tierIndex], tierIndex, payload, out BlobHandle handle))
+        {
+            throw new InvalidOperationException(
+                $"UnmanagedBlobArena tier ({_tiers[tierIndex].BlockSize}B) exhausted. No free slab blocks available.");
+        }
+
+        return handle;
+    }
+
+    /// <summary>
+    /// Attempts to allocate a payload without throwing on oversized input or tier exhaustion.
+    /// </summary>
+    public bool TryAllocate(ReadOnlySpan<byte> payload, out BlobHandle handle)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (payload.IsEmpty)
+        {
+            handle = default;
+            return true;
+        }
+
+        if (payload.Length > ushort.MaxValue)
+        {
+            handle = default;
+            return false;
+        }
+
+        int tierIndex = SelectTierForLength(payload.Length);
+        if (tierIndex < 0)
+        {
+            handle = default;
+            return false;
+        }
+
+        return TryAllocateInTier(_tiers[tierIndex], tierIndex, payload, out handle);
+    }
+
+    private static bool TryAllocateInTier(SlabTier tier, int tierIndex, ReadOnlySpan<byte> payload, out BlobHandle handle)
+    {
         lock (tier.SyncRoot)
         {
             if (tier.FreeTop == 0)
             {
-                throw new InvalidOperationException(
-                    $"UnmanagedBlobArena tier ({tier.BlockSize}B) exhausted. No free slab blocks available.");
+                handle = default;
+                return false;
             }
 
             uint blockIndex = tier.FreeBlocks[--tier.FreeTop];
@@ -244,7 +320,8 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
             payload.CopyTo(blockSpan);
 
             uint encodedOffset = BlobHandle.EncodeOffset(tierIndex, slabOffset);
-            return new BlobHandle(encodedOffset, (ushort)payload.Length, tier.Generations[blockIndex]);
+            handle = new BlobHandle(encodedOffset, (ushort)payload.Length, tier.Generations[blockIndex]);
+            return true;
         }
     }
 
@@ -265,7 +342,98 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
         }
     }
 
+    /// <summary>
+    /// Thread-safely copies the payload for a valid BlobHandle into a caller-provided span under the tier lock.
+    /// </summary>
+    public bool TryRead(BlobHandle handle, Span<byte> destination, out int bytesWritten)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        bytesWritten = 0;
+
+        if (handle.IsNull)
+        {
+            return true;
+        }
+
+        int tierIndex = handle.TierIndex;
+        if (tierIndex < 0 || tierIndex >= _tiers.Length)
+        {
+            return false;
+        }
+
+        SlabTier tier = _tiers[tierIndex];
+        uint rawOffset = handle.RawSlabOffset;
+        if (rawOffset % (uint)tier.BlockSize != 0 || handle.Length > tier.BlockSize || destination.Length < handle.Length)
+        {
+            return false;
+        }
+
+        uint blockIndex = rawOffset / (uint)tier.BlockSize;
+        lock (tier.SyncRoot)
+        {
+            if (blockIndex >= (uint)tier.BlockCount || tier.Generations[blockIndex] != handle.Generation)
+            {
+                return false;
+            }
+
+            new ReadOnlySpan<byte>(tier.SlabPtr + rawOffset, handle.Length).CopyTo(destination);
+            bytesWritten = handle.Length;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Non-mutating probe returning tier/block metadata for a valid, non-stale BlobHandle.
+    /// </summary>
+    public bool TryGetBlockInfo(BlobHandle handle, out int tierIndex, out int blockSize, out ushort generation)
+    {
+        tierIndex = 0;
+        blockSize = 0;
+        generation = 0;
+
+        if (_disposed || handle.IsNull)
+        {
+            return false;
+        }
+
+        int resolvedTier = handle.TierIndex;
+        if (resolvedTier < 0 || resolvedTier >= _tiers.Length)
+        {
+            return false;
+        }
+
+        SlabTier tier = _tiers[resolvedTier];
+        uint rawOffset = handle.RawSlabOffset;
+        if (rawOffset % (uint)tier.BlockSize != 0)
+        {
+            return false;
+        }
+
+        uint blockIndex = rawOffset / (uint)tier.BlockSize;
+        lock (tier.SyncRoot)
+        {
+            if (blockIndex >= (uint)tier.BlockCount || tier.Generations[blockIndex] != handle.Generation)
+            {
+                return false;
+            }
+
+            tierIndex = resolvedTier;
+            blockSize = tier.BlockSize;
+            generation = tier.Generations[blockIndex];
+            return true;
+        }
+    }
+
     public void Free(BlobHandle handle)
+    {
+        _ = TryFree(handle);
+    }
+
+    /// <summary>
+    /// Defers freeing a BlobHandle until the standby snapshot epoch advances to or past <paramref name="epoch"/>.
+    /// Keeps the block readable for concurrent Slow Bus snapshot readers until reclamation.
+    /// </summary>
+    public void Retire(BlobHandle handle, ulong epoch)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -274,17 +442,66 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
             return;
         }
 
+        lock (_retireLock)
+        {
+            _retiredQueue.Enqueue(new RetiredBlob(handle, epoch));
+        }
+    }
+
+    /// <summary>
+    /// Reclaims all retired blocks whose retirement epoch is less than or equal to <paramref name="safeEpoch"/>.
+    /// Returns the number of blocks actually freed.
+    /// </summary>
+    public int ReclaimUpTo(ulong safeEpoch)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        int reclaimed = 0;
+        while (true)
+        {
+            BlobHandle handleToFree;
+            lock (_retireLock)
+            {
+                if (_retiredQueue.Count == 0 || _retiredQueue.Peek().RetiredEpoch > safeEpoch)
+                {
+                    break;
+                }
+
+                handleToFree = _retiredQueue.Dequeue().Handle;
+            }
+
+            if (TryFree(handleToFree))
+            {
+                reclaimed++;
+            }
+        }
+
+        return reclaimed;
+    }
+
+    /// <summary>
+    /// Attempts to free a BlobHandle, returning true if the block was active and reclaimed.
+    /// </summary>
+    public bool TryFree(BlobHandle handle)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (handle.IsNull)
+        {
+            return false;
+        }
+
         int tierIndex = handle.TierIndex;
         if (tierIndex < 0 || tierIndex >= _tiers.Length)
         {
-            return;
+            return false;
         }
 
         SlabTier tier = _tiers[tierIndex];
         uint rawOffset = handle.RawSlabOffset;
         if (rawOffset % (uint)tier.BlockSize != 0)
         {
-            return;
+            return false;
         }
 
         uint blockIndex = rawOffset / (uint)tier.BlockSize;
@@ -292,7 +509,7 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
         {
             if (blockIndex >= (uint)tier.BlockCount || tier.Generations[blockIndex] != handle.Generation)
             {
-                return;
+                return false;
             }
 
             new Span<byte>(tier.SlabPtr + rawOffset, tier.BlockSize).Clear();
@@ -301,6 +518,7 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
             tier.Generations[blockIndex] = nextGen == 0 ? (ushort)1 : nextGen;
 
             tier.FreeBlocks[tier.FreeTop++] = blockIndex;
+            return true;
         }
     }
 
@@ -349,6 +567,145 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
         }
     }
 
+    internal int TierCount => _tiers.Length;
+
+    internal SlabTierTelemetry GetTierTelemetry(int tierIndex)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        SlabTier tier = _tiers[tierIndex];
+        lock (tier.SyncRoot)
+        {
+            return new SlabTierTelemetry(
+                BlockSize: tier.BlockSize,
+                BlockCount: tier.BlockCount,
+                AvailableBlocks: tier.FreeTop,
+                UsedBlocks: tier.BlockCount - tier.FreeTop,
+                IsCacheLineAligned: tier.Slab.IsAligned64);
+        }
+    }
+
+    internal int GetSerializedPayloadSize()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int size = 0;
+        for (int i = 0; i < _tiers.Length; i++)
+        {
+            SlabTier t = _tiers[i];
+            // BlockSize (4) + BlockCount (4) + FreeTop (4) + Generations (BlockCount * 2) + FreeBlocks (BlockCount * 4) + Slab (BlockCount * BlockSize)
+            size = checked(size + 12 + (t.BlockCount * 2) + (t.BlockCount * 4) + (t.BlockCount * t.BlockSize));
+        }
+        return size;
+    }
+
+    internal void WriteSnapshotPayload(Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int offset = 0;
+
+        for (int i = 0; i < _tiers.Length; i++)
+        {
+            SlabTier tier = _tiers[i];
+            lock (tier.SyncRoot)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(offset, 4), tier.BlockSize);
+                offset += 4;
+                BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(offset, 4), tier.BlockCount);
+                offset += 4;
+                BinaryPrimitives.WriteInt32LittleEndian(destination.Slice(offset, 4), tier.FreeTop);
+                offset += 4;
+
+                for (int b = 0; b < tier.BlockCount; b++)
+                {
+                    BinaryPrimitives.WriteUInt16LittleEndian(destination.Slice(offset, 2), tier.Generations[b]);
+                    offset += 2;
+                }
+
+                for (int b = 0; b < tier.BlockCount; b++)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(destination.Slice(offset, 4), tier.FreeBlocks[b]);
+                    offset += 4;
+                }
+
+                int slabBytes = tier.BlockCount * tier.BlockSize;
+                tier.Slab.AsReadOnlySpan(slabBytes).CopyTo(destination.Slice(offset, slabBytes));
+                offset += slabBytes;
+            }
+        }
+    }
+
+    internal bool TryRestoreSnapshotPayload(ReadOnlySpan<byte> source)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int offset = 0;
+
+        // First validate all tier headers & bounds before mutating
+        int probeOffset = 0;
+        for (int i = 0; i < _tiers.Length; i++)
+        {
+            if (probeOffset + 12 > source.Length)
+            {
+                return false;
+            }
+
+            int blockSize = BinaryPrimitives.ReadInt32LittleEndian(source.Slice(probeOffset, 4));
+            int blockCount = BinaryPrimitives.ReadInt32LittleEndian(source.Slice(probeOffset + 4, 4));
+            int freeTop = BinaryPrimitives.ReadInt32LittleEndian(source.Slice(probeOffset + 8, 4));
+            probeOffset += 12;
+
+            if (blockSize != _tiers[i].BlockSize || blockCount != _tiers[i].BlockCount || freeTop < 0 || freeTop > blockCount)
+            {
+                return false;
+            }
+
+            int tierDataBytes = (blockCount * 2) + (blockCount * 4) + (blockCount * blockSize);
+            if (probeOffset + tierDataBytes > source.Length)
+            {
+                return false;
+            }
+
+            probeOffset += tierDataBytes;
+        }
+
+        if (probeOffset != source.Length)
+        {
+            return false;
+        }
+
+        lock (_retireLock)
+        {
+            _retiredQueue.Clear();
+        }
+
+        for (int i = 0; i < _tiers.Length; i++)
+        {
+            SlabTier tier = _tiers[i];
+            lock (tier.SyncRoot)
+            {
+                offset += 8; // skip validated BlockSize, BlockCount
+                tier.FreeTop = BinaryPrimitives.ReadInt32LittleEndian(source.Slice(offset, 4));
+                offset += 4;
+
+                for (int b = 0; b < tier.BlockCount; b++)
+                {
+                    tier.Generations[b] = BinaryPrimitives.ReadUInt16LittleEndian(source.Slice(offset, 2));
+                    offset += 2;
+                }
+
+                for (int b = 0; b < tier.BlockCount; b++)
+                {
+                    tier.FreeBlocks[b] = BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(offset, 4));
+                    offset += 4;
+                }
+
+                int slabBytes = tier.BlockCount * tier.BlockSize;
+                source.Slice(offset, slabBytes).CopyTo(tier.Slab.AsSpan(slabBytes));
+                offset += slabBytes;
+            }
+        }
+
+        return true;
+    }
+
     private static void ValidateTierArgs(int blockSize, int blockCount)
     {
         if (blockSize <= 0 || blockSize > ushort.MaxValue)
@@ -370,6 +727,10 @@ public sealed unsafe class UnmanagedBlobArena : IDisposable
         }
 
         _disposed = true;
+        lock (_retireLock)
+        {
+            _retiredQueue.Clear();
+        }
         for (int i = 0; i < _tiers.Length; i++)
         {
             _tiers[i]?.Dispose();

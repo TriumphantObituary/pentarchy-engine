@@ -36,9 +36,20 @@ public readonly struct GraphEdge : IEquatable<GraphEdge>
     /// </summary>
     public void Serialize(Span<byte> destination)
     {
-        if (destination.Length < SizeInBytes)
+        if (!TrySerialize(destination))
         {
             throw new ArgumentException($"Serialization destination requires at least {SizeInBytes} bytes.", nameof(destination));
+        }
+    }
+
+    /// <summary>
+    /// Attempts to flatten the graph edge into a 32-byte destination span without throwing.
+    /// </summary>
+    public bool TrySerialize(Span<byte> destination)
+    {
+        if (destination.Length < SizeInBytes)
+        {
+            return false;
         }
 
         // Bytes 0-7: Source Node Handle
@@ -56,6 +67,7 @@ public readonly struct GraphEdge : IEquatable<GraphEdge>
 
         // Bytes 28-31: Zero out trailing padding explicitly to prevent leaking random memory states
         destination.Slice(28, 4).Clear();
+        return true;
     }
 
     /// <summary>
@@ -63,20 +75,35 @@ public readonly struct GraphEdge : IEquatable<GraphEdge>
     /// </summary>
     public static GraphEdge Deserialize(ReadOnlySpan<byte> slotData)
     {
-        if (slotData.Length != SizeInBytes)
+        if (!TryDeserialize(slotData, out GraphEdge edge))
         {
             throw new ArgumentException($"Deserialization requires an exact {SizeInBytes}-byte window slot.", nameof(slotData));
         }
 
+        return edge;
+    }
+
+    /// <summary>
+    /// Attempts to rehydrate a fixed 32-byte memory window without throwing on invalid buffer length.
+    /// </summary>
+    public static bool TryDeserialize(ReadOnlySpan<byte> slotData, out GraphEdge result)
+    {
+        result = default;
+        if (slotData.Length != SizeInBytes)
+        {
+            return false;
+        }
+
         ulong source = BinaryPrimitives.ReadUInt64LittleEndian(slotData.Slice(0, 8));
         ulong dest = BinaryPrimitives.ReadUInt64LittleEndian(slotData.Slice(8, 8));
-        
+
         long costBits = BinaryPrimitives.ReadInt64LittleEndian(slotData.Slice(16, 8));
         double cost = BitConverter.Int64BitsToDouble(costBits);
 
         uint flags = BinaryPrimitives.ReadUInt32LittleEndian(slotData.Slice(24, 4));
 
-        return new GraphEdge(source, dest, cost, flags);
+        result = new GraphEdge(source, dest, cost, flags);
+        return true;
     }
 
     // Unboxed value equality contracts maximizing execution velocity during graph traversal evaluations

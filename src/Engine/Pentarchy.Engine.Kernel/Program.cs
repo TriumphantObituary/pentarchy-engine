@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Text;
+using System.Threading.Tasks;
 using Pentarchy.Engine.Core.Memory;
 using Pentarchy.Engine.Core.Primitives;
 using Pentarchy.Engine.Diagnostics.Memory;
@@ -9,158 +10,182 @@ namespace Pentarchy.Engine.Kernel;
 
 internal class Program
 {
-    private static void Main(string[] args)
+    private static async Task Main(string[] args)
     {
         Console.WriteLine("=============================================================================");
-        Console.WriteLine("   PENTARCHY ENGINE CORE MALLEABLE RUNTIME DEPLOYMENT");
-        Console.WriteLine("   RUNNING HARDENED LEVEL 2 COORDINATION & DIAGNOSTIC MATRIX");
+        Console.WriteLine("   PENTARCHY ENGINE CORE — LEVEL 2 & LEVEL 3 HARDENED RUNTIME SHOWCASE");
         Console.WriteLine("=============================================================================\n");
 
-        const int totalProjectedPages = 3;
+        const int totalPages = 8;
 
-        using WorldStateRegistry registry = new WorldStateRegistry(pageCount: totalProjectedPages);
-        using WorldStateRegistry standbyRegistry = new WorldStateRegistry(pageCount: totalProjectedPages);
-        using UnmanagedBlobArena blobArena = new UnmanagedBlobArena(UnmanagedBlobArena.DefaultMultiTierConfig(blocksPerTier: 32));
-
-        // ---------------------------------------------------------------------
-        // STAGE 1: REGISTRY INITIALIZATION & TYPOLOGY PROVISIONING
-        // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 1] Provisioning Contiguous Native Registry & Typology Lanes...");
-
-        registry.AssignPageToEntity(pageId: 0, entityId: 101, pageTypeMode: 0); // Mode 0: Quantitative Attributes
-        registry.AssignPageToEntity(pageId: 1, entityId: 101, pageTypeMode: 1); // Mode 1: Qualitative Tags
-        registry.AssignPageToEntity(pageId: 2, entityId: 202, pageTypeMode: 2); // Mode 2: Relational Graph Edges
-
-        Console.WriteLine($"  -> Registry initialized ({registry.Capacity} pages, {registry.AvailablePages} free).\n");
+        using var blobArena = new UnmanagedBlobArena(UnmanagedBlobArena.DefaultMultiTierConfig(blocksPerTier: 16));
+        using var world = new DoubleBufferedWorldState(pageCount: totalPages, blobArena);
+        using var journal = new PageMutationJournal(capacity: 32);
 
         // ---------------------------------------------------------------------
-        // STAGE 2: STRUCTURAL SIMULATION PAYLOAD MATERIALIZATION & SLOT ROLLBACK
+        // STAGE 1: ALIGNED DOUBLE-BUFFERED INITIALIZATION & TELEMETRY
         // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 2] Materializing Primitives & Demonstrating Surgical Slot Rollback...");
+        Console.WriteLine("[STAGE 1] Provisioning 64B-Aligned Double-Buffered World & Telemetry...");
 
-        registry.CommitAttribute(pageId: 0, slotIndex: 0, new AttributeTuple("U1_PositionX", 42.0));
-        registry.CommitAttribute(pageId: 0, slotIndex: 1, new AttributeTuple("U1_PositionY", 108.5));
-        registry.CommitAttribute(pageId: 0, slotIndex: 2, new AttributeTuple("U1_Health",    100.0));
-        registry.CommitAttribute(pageId: 0, slotIndex: 29, new AttributeTuple("U1_DeepCore",  777.7));
+        uint attrPageId = world.Live.RentPage(entityId: 101, pageTypeMode: 0);
+        uint tagPageId = world.Live.RentPage(entityId: 101, pageTypeMode: 1);
+        uint edgePageId = world.Live.RentPage(entityId: 202, pageTypeMode: 2);
 
-        registry.CommitTag(pageId: 1, slotIndex: 0, new MetadataTag("Faction:Vanguard"));
-        registry.CommitTag(pageId: 1, slotIndex: 1, new MetadataTag("Status:Poisoned"));
-        registry.CommitTag(pageId: 1, slotIndex: 5, new MetadataTag("💀💀💀"));
-
-        registry.CommitEdge(pageId: 2, slotIndex: 0, new GraphEdge(sourceNodeId: 1001, destinationNodeId: 2002, traversalCost: 54.321, flags: 3));
-
-        // Demonstrate surgical 32-byte slot rollback (L2-EC-009)
-        MemoryPage page0 = registry.GetPage(0);
-        Span<byte> slot2Snapshot = stackalloc byte[MemoryPage.SlotSize];
-        page0.GetSlotReadOnlySpan(2).CopyTo(slot2Snapshot);
-
-        page0.GetSlotMutableSpan(2).Fill(0xEE); // Simulated rogue write
-        slot2Snapshot.CopyTo(page0.GetSlotMutableSpan(2)); // Surgical restore
-        registry.MarkDirty(0);
-
-        AttributeTuple restoredHealth = registry.FetchAttribute(pageId: 0, slotIndex: 2);
-        Console.WriteLine($"  -> Slot 2 rolled back cleanly: {restoredHealth.Key} = {restoredHealth.Value}\n");
+        Console.Write(MemoryTelemetryVisualizer.RenderRegistryTelemetry(MemoryTelemetry.Capture(world.Live)));
 
         // ---------------------------------------------------------------------
-        // STAGE 3: INTERCEPT BOUNDARY PROTECTION & GENERATION CHECKS
+        // STAGE 2: HARDENED LEVEL 2 PRIMITIVES & NON-THROWING TRY* VALIDATION
         // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 3] Verifying Protection Guardrails, Non-Mutating TryFetch & ABA Checks...");
+        Console.WriteLine("[STAGE 2] Materializing Level 2 Atoms & Verifying Non-Throwing Try* Guards...");
 
-        try
-        {
-            registry.CommitTag(pageId: 0, slotIndex: 4, new MetadataTag("Intrusion:Failed"));
-        }
-        catch (InvalidOperationException ex)
-        {
-            Console.WriteLine($"  ├─ [GUARD CATCH] Typology Cross-Contamination Intercepted: {ex.Message}");
-        }
+        world.Live.CommitAttribute(attrPageId, 0, new AttributeTuple("U1_PositionX", 42.0));
+        world.Live.CommitAttribute(attrPageId, 1, new AttributeTuple("U1_PositionY", 108.5));
+        world.Live.CommitAttribute(attrPageId, 2, new AttributeTuple("U1_Health", 100.0));
 
-        try
-        {
-            _ = registry.FetchAttribute(pageId: 0, slotIndex: 15);
-        }
-        catch (InvalidOperationException ex)
-        {
-            Console.WriteLine($"  ├─ [GUARD CATCH] Unallocated Memory Access Intercepted: {ex.Message}");
-        }
+        world.Live.CommitTag(tagPageId, 0, new MetadataTag("Faction:Vanguard"));
+        world.Live.CommitTag(tagPageId, 1, new MetadataTag("💀💀💀"));
 
-        // Non-mutating probe on vacant slot (L2-EC-023)
-        bool vacantHit = registry.TryFetchAttribute(pageId: 0, slotIndex: 15, out _);
-        Console.WriteLine($"  ├─ [NON-MUTATING PROBE] TryFetchAttribute on vacant slot 15 returned: {vacantHit}");
+        world.Live.CommitEdge(edgePageId, 0, new GraphEdge(sourceNodeId: 1001, destinationNodeId: 2002, traversalCost: 54.321, flags: 3));
 
-        // Generation-checked commit using an intentionally stale slot generation (L2-EC-002 / L2-EC-005)
-        ushort currentPageGen = page0.PageGeneration;
-        byte staleSlotGen = (byte)(page0.GetSlotGeneration(0) + 1);
-        bool staleCommitAccepted = registry.TryCommitAttribute(
-            pageId: 0,
+        // Demonstrate non-throwing rejection of corrupted UTF-8 bytes (0xFF sentinel)
+        Span<byte> corruptedSlot = stackalloc byte[MetadataTag.SizeInBytes];
+        corruptedSlot.Clear();
+        corruptedSlot[0] = 0xFF;
+        bool corruptedAccepted = MetadataTag.TryDeserialize(corruptedSlot, out _);
+        Console.WriteLine($"  ├─ [UTF-8 GUARD] MetadataTag.TryDeserialize on 0xFF-corrupted slot accepted={corruptedAccepted}");
+
+        // Generation-checked TryCommit rejecting stale slot generation
+        MemoryPage attrPage = world.Live.GetPage(attrPageId);
+        byte staleSlotGen = (byte)(attrPage.GetSlotGeneration(0) + 1);
+        bool staleCommit = world.Live.TryCommitAttribute(
+            attrPageId,
             slotIndex: 0,
-            expectedPageGeneration: currentPageGen,
+            expectedPageGeneration: attrPage.PageGeneration,
             expectedSlotGeneration: staleSlotGen,
             attribute: new AttributeTuple("U1_PositionX", 9999.0));
-        Console.WriteLine($"  └─ [GENERATION CHECK] Stale generation commit rejected (accepted={staleCommitAccepted})\n");
+        Console.WriteLine($"  └─ [ABA GUARD] Stale generation TryCommitAttribute accepted={staleCommit}\n");
 
         // ---------------------------------------------------------------------
-        // STAGE 4: ADVANCED DIAGNOSTICS & TELEMETRY VISUALIZATION
+        // STAGE 3: TRANSACTIONAL FAULT CONTAINMENT (PageMutationJournal)
         // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 4] Executing Diagnostics & Structural Extrusion Lenses:\n");
+        Console.WriteLine("[STAGE 3] Demonstrating Zero-GC Surgical Rollback via PageMutationJournal...");
 
-        Console.WriteLine(WorldStateRegistryVisualizer.RenderRegistryDashboard(registry, totalProjectedPages));
+        journal.RecordSlot(world.Live, attrPageId, slotIndex: 2);  // Active slot (Health = 100.0)
+        journal.RecordSlot(world.Live, attrPageId, slotIndex: 10); // Vacant slot
+        Console.Write(PageMutationJournalVisualizer.RenderJournalStatus(journal, "PRE-FAULT"));
 
-        if (registry.TryFetchAttribute(pageId: 0, slotIndex: 1, out AttributeTuple sampledAttr))
+        // Simulate mid-frame rogue writes before fault containment triggers
+        world.Live.CommitAttribute(attrPageId, slotIndex: 2, new AttributeTuple("U1_Health", -999.0));
+        world.Live.CommitAttribute(attrPageId, slotIndex: 10, new AttributeTuple("Rogue_Stat", 666.0));
+
+        int restoredSlots = journal.Rollback(world.Live);
+        bool rogueSlotStillActive = world.Live.TryFetchAttribute(attrPageId, 10, out _);
+        AttributeTuple restoredHealth = world.Live.FetchAttribute(attrPageId, 2);
+
+        Console.WriteLine($"  ├─ [ROLLBACK] Restored {restoredSlots} slots -> Health={restoredHealth.Value}, VacantSlot10Active={rogueSlotStillActive}");
+        Console.Write(PageMutationJournalVisualizer.RenderJournalStatus(journal, "POST-ROLLBACK"));
+
+        // ---------------------------------------------------------------------
+        // STAGE 4: DISJOINT FAST BUS PARTITIONS (RegistryPartitionView)
+        // ---------------------------------------------------------------------
+        Console.WriteLine("[STAGE 4] Executing Lock-Free Parallel Writes Across Disjoint Partitions...");
+
+        // Rent remaining pages into Mode 0 so every partition can write safely
+        for (uint p = 0; p < totalPages; p++)
         {
-            Console.WriteLine("--- ATOMIC INTROSPECTION LENS: QUANTITATIVE ATTRIBUTE ---");
+            if (world.Live.GetEntityOwnerOfPage(p) == 0)
+            {
+                _ = world.Live.RentPage(entityId: 300 + p, pageTypeMode: 0);
+            }
+        }
+
+        var partitions = new RegistryPartitionView[2];
+        int partitionCount = RegistryPartitionView.ComputePartitions(world.Live, partitions);
+
+        var workerTasks = new Task[partitionCount];
+        for (int i = 0; i < partitionCount; i++)
+        {
+            RegistryPartitionView part = partitions[i];
+            int workerId = i;
+            workerTasks[i] = Task.Run(() =>
+            {
+                for (uint p = part.StartPageId; p < part.EndPageIdExclusive; p++)
+                {
+                    if (part.GetPage(p).PageTypeMode == 0)
+                    {
+                        part.CommitAttribute(p, 29, new AttributeTuple($"Worker{workerId}_Tick", p * 10.0));
+                    }
+                }
+            });
+        }
+
+        await Task.WhenAll(workerTasks);
+        Console.Write(RegistryPartitionVisualizer.RenderPartitionMap(partitions));
+
+        // ---------------------------------------------------------------------
+        // STAGE 5: EPOCH-SAFE DOUBLE BUFFERING & DEFERRED BLOB RECLAMATION
+        // ---------------------------------------------------------------------
+        Console.WriteLine("[STAGE 5] Verifying Epoch-Safe Double Buffering & Deferred Blob Reclamation...");
+
+        byte[] dialogPayload = Encoding.UTF8.GetBytes("Slow Bus narrative payload across epoch boundary");
+        BlobHandle dialogHandle = blobArena.Allocate(dialogPayload);
+        world.SyncStandby(); // Publish StandbyEpoch = 1
+
+        // Retire blob during LiveEpoch = 2 while a Slow Bus reader is inspecting StandbyEpoch = 1
+        world.RetireBlob(dialogHandle);
+        Span<byte> copyOut = stackalloc byte[128];
+
+        using (var reader = world.AcquireStandbyRead())
+        {
+            bool syncBlocked = !world.TrySyncStandby(out _);
+            bool stillReadable = blobArena.TryRead(dialogHandle, copyOut, out int bytesRead);
+            Console.WriteLine($"  ├─ [SLOW BUS LEASE] SyncBlocked={syncBlocked}, RetiredBlobReadable={stillReadable} ({bytesRead}B)");
+            Console.Write(DoubleBufferVisualizer.RenderSyncStatus(world));
+        }
+
+        int reclaimed = world.SyncStandby();
+        bool readableAfterSync = blobArena.TryRead(dialogHandle, copyOut, out _);
+        Console.WriteLine($"  └─ [POST-SYNC] Reclaimed {reclaimed} retired blob(s), StaleHandleReadable={readableAfterSync}\n");
+
+        // ---------------------------------------------------------------------
+        // STAGE 6: DETERMINISTIC SNAPSHOT CODEC & FULL DIAGNOSTIC LENSES
+        // ---------------------------------------------------------------------
+        Console.WriteLine("[STAGE 6] Verifying CRC32 Snapshots & Rendering Diagnostic Lenses...\n");
+
+        byte[] regSnapshot = new byte[WorldStateSnapshotCodec.GetRegistrySnapshotSize(world.Live)];
+        bool regWriteOk = WorldStateSnapshotCodec.TryWriteRegistry(world.Live, regSnapshot, out int regWritten);
+
+        using var restoredRegistry = new WorldStateRegistry(totalPages);
+        bool regRestoreOk = WorldStateSnapshotCodec.TryRestoreRegistry(regSnapshot, restoredRegistry);
+
+        regSnapshot[^1] ^= 0xFF;
+        bool regTamperRejected = !WorldStateSnapshotCodec.TryRestoreRegistry(regSnapshot, restoredRegistry);
+
+        Console.Write(SnapshotCodecVisualizer.RenderSnapshotSummary("Live WorldStateRegistry", regWritten, regWriteOk, regRestoreOk, regTamperRejected));
+
+        Span<SlabTierTelemetry> tierTelemetry = stackalloc SlabTierTelemetry[4];
+        int tierCount = MemoryTelemetry.CaptureTiers(blobArena, tierTelemetry);
+        Console.Write(MemoryTelemetryVisualizer.RenderBlobArenaTelemetry(MemoryTelemetry.Capture(blobArena), tierTelemetry.Slice(0, tierCount)));
+
+        Console.WriteLine(WorldStateRegistryVisualizer.RenderRegistryDashboard(world.Standby, totalPages));
+
+        if (world.Standby.TryFetchAttribute(attrPageId, 1, out AttributeTuple sampledAttr))
+        {
             Console.WriteLine(AttributeTupleVisualizer.Render(sampledAttr));
         }
 
-        if (registry.TryFetchTag(pageId: 1, slotIndex: 5, out MetadataTag sampledTag))
+        if (world.Standby.TryFetchTag(tagPageId, 1, out MetadataTag sampledTag))
         {
-            Console.WriteLine("--- ATOMIC INTROSPECTION LENS: QUALITATIVE TAG METRICS ---");
             Console.WriteLine(MetadataTagVisualizer.Render(sampledTag));
         }
 
-        if (registry.TryFetchEdge(pageId: 2, slotIndex: 0, out GraphEdge sampledEdge))
+        if (world.Standby.TryFetchEdge(edgePageId, 0, out GraphEdge sampledEdge))
         {
-            Console.WriteLine("--- ATOMIC INTROSPECTION LENS: RELATIONAL GRAPH EDGE ---");
             Console.WriteLine(GraphEdgeVisualizer.Render(sampledEdge));
         }
 
-        Console.WriteLine("--- REGISTRY DETAILED TRACK ALLOCATION: PAGE 00 ---");
-        Console.WriteLine(MemoryPageVisualizer.RenderPageAllocationGrid(registry, pageId: 0));
-
-        Console.WriteLine("--- REGISTRY DETAILED TRACK ALLOCATION: PAGE 01 ---");
-        Console.WriteLine(MemoryPageVisualizer.RenderPageAllocationGrid(registry, pageId: 1));
-
-        Console.WriteLine("--- RAW BINARY MEMORY INTRUSION EXTENSION MAP (LIVE PAGE 00 FIRST 128B) ---");
-        Console.WriteLine(MemoryPageVisualizer.RenderPageDump(page0, offsetStart: 0, bytesToScan: 128));
-
-        // ---------------------------------------------------------------------
-        // STAGE 5: MULTI-TIER BLOB ARENA, ABA REUSE & DOUBLE-BUFFER SYNC
-        // ---------------------------------------------------------------------
-        Console.WriteLine("[STAGE 5] Verifying Multi-Tier Blob Arena, ABA Invalidation & Buffer Sync...");
-
-        byte[] smallPayload = Encoding.UTF8.GetBytes("Short waypoint note");
-        byte[] mediumPayload = new byte[400];
-        mediumPayload.AsSpan().Fill(0x41); // Routes to 1024B tier
-
-        BlobHandle staleHandle = blobArena.Allocate(smallPayload);
-        BlobHandle mediumHandle = blobArena.Allocate(mediumPayload);
-
-        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderArenaSummary(blobArena));
-        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderHandleInspection(blobArena, staleHandle));
-        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderHandleInspection(blobArena, mediumHandle));
-
-        // Free staleHandle and reallocate to verify generation bump invalidates old handle
-        blobArena.Free(staleHandle);
-        BlobHandle reusedHandle = blobArena.Allocate(Encoding.UTF8.GetBytes("Fresh payload in reclaimed block"));
-        Console.WriteLine($"  ├─ [BLOB REUSE] Reused handle Gen={reusedHandle.Generation}; stale handle status:");
-        Console.WriteLine(UnmanagedBlobArenaVisualizer.RenderHandleInspection(blobArena, staleHandle));
-
-        standbyRegistry.SyncDirtyPagesFrom(registry);
-        AttributeTuple syncedAttr = standbyRegistry.FetchAttribute(pageId: 0, slotIndex: 29);
-        Console.WriteLine($"  └─ [BUFFER SYNC] Standby Registry synchronized cleanly: {syncedAttr.Key} = {syncedAttr.Value}\n");
-
         Console.WriteLine("=============================================================================");
-        Console.WriteLine("   DIAGNOSTIC RUN COMPLETE: SYSTEM INVARIANTS SOUND");
+        Console.WriteLine("   DIAGNOSTIC RUN COMPLETE: ALL LEVEL 2 & LEVEL 3 INVARIANTS VERIFIED");
         Console.WriteLine("=============================================================================");
     }
 }

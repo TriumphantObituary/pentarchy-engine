@@ -287,4 +287,24 @@ public class WorldStateRegistryTests
             }
         }
     }
+
+    [Fact]
+    public void Registry_Should_BeCacheLineAlignedAndSupportTryRentAndRecyclePage()
+    {
+        using var registry = new WorldStateRegistry(pageCount: 2);
+        Assert.True(registry.IsCacheLineAligned);
+        Assert.True(registry.GetPage(0).IsCacheLineAligned);
+        Assert.True(registry.GetPage(1).IsCacheLineAligned);
+
+        Assert.True(registry.TryRentPage(entityId: 10, pageTypeMode: 0, out uint page0));
+        Assert.True(registry.TryRentPage(entityId: 20, pageTypeMode: 0, out uint page1));
+        Assert.False(registry.TryRentPage(entityId: 30, pageTypeMode: 0, out _));
+
+        registry.CommitAttribute(page0, 0, new AttributeTuple("HP", 100));
+        Assert.True(registry.RecyclePage(page0));
+        Assert.False(registry.RecyclePage(page0)); // Already free
+        Assert.Equal(1, registry.AvailablePages);
+        Assert.Equal(0UL, registry.GetEntityOwnerOfPage(page0));
+        Assert.True(registry.GetPage(page0).IsEmpty);
+    }
 }

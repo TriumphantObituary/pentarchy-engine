@@ -12,18 +12,34 @@ namespace Pentarchy.Engine.Core.Memory;
 /// </summary>
 public sealed unsafe class WorldStateRegistry : IDisposable
 {
-    private readonly byte* _slabPtr;
-    private readonly nuint _slabByteLength;
+    private readonly AlignedNativeSlab _slab;
     private readonly int _pageCount;
     private readonly MemoryPage[] _pages;
     private readonly ulong[] _dirtyPageMask;
     private readonly uint[] _freePageStack;
+    private readonly bool[] _isPageFree;
     private readonly object _poolLock = new();
 
     private int _freePageTop;
     private bool _disposed;
 
     public int Capacity => _pageCount;
+
+    public bool IsCacheLineAligned => !_disposed && _slab.IsAligned64;
+
+    public int DirtyPageCount
+    {
+        get
+        {
+            ThrowIfDisposed();
+            int count = 0;
+            for (int i = 0; i < _dirtyPageMask.Length; i++)
+            {
+                count += BitOperations.PopCount(Volatile.Read(ref _dirtyPageMask[i]));
+            }
+            return count;
+        }
+    }
 
     public int AvailablePages
     {
@@ -45,27 +61,29 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         }
 
         _pageCount = pageCount;
-        _slabByteLength = (nuint)pageCount * MemoryPage.PageSize;
-        _slabPtr = (byte*)NativeMemory.AllocZeroed(_slabByteLength);
+        nuint slabByteLength = checked((nuint)pageCount * MemoryPage.PageSize);
+        _slab = new AlignedNativeSlab(slabByteLength, MemoryPage.CacheLineSize);
 
         try
         {
+            byte* slabPtr = _slab.Pointer;
             _pages = new MemoryPage[pageCount];
             _dirtyPageMask = new ulong[(pageCount + 63) / 64];
             _freePageStack = new uint[pageCount];
+            _isPageFree = new bool[pageCount];
             _freePageTop = pageCount;
 
             for (int i = 0; i < pageCount; i++)
             {
-                byte* pagePtr = _slabPtr + ((nuint)i * MemoryPage.PageSize);
+                byte* pagePtr = slabPtr + ((nuint)i * MemoryPage.PageSize);
                 _pages[i] = new MemoryPage(pagePtr, pageId: (uint)i, entityId: 0, pageTypeMode: 0);
                 _freePageStack[pageCount - 1 - i] = (uint)i;
+                _isPageFree[i] = true;
             }
         }
         catch
         {
-            NativeMemory.Free(_slabPtr);
-            _slabPtr = null;
+            _slab.Dispose();
             throw;
         }
     }
@@ -83,27 +101,39 @@ public sealed unsafe class WorldStateRegistry : IDisposable
 
     public uint RentPage(ulong entityId, byte pageTypeMode)
     {
-        ThrowIfDisposed();
+        if (!TryRentPage(entityId, pageTypeMode, out uint pageId))
+        {
+            throw new InvalidOperationException("WorldStateRegistry capacity exhausted. No free pages available.");
+        }
 
-        uint pageId;
-        MemoryPage page;
+        return pageId;
+    }
+
+    /// <summary>
+    /// Attempts to rent a free page without throwing when registry capacity is exhausted.
+    /// </summary>
+    public bool TryRentPage(ulong entityId, byte pageTypeMode, out uint pageId)
+    {
+        ThrowIfDisposed();
 
         lock (_poolLock)
         {
             if (_freePageTop == 0)
             {
-                throw new InvalidOperationException("WorldStateRegistry capacity exhausted. No free pages available.");
+                pageId = 0;
+                return false;
             }
 
             pageId = _freePageStack[--_freePageTop];
-            page = _pages[pageId];
+            _isPageFree[pageId] = false;
+            MemoryPage page = _pages[pageId];
             page.AdvancePageGenerationOnRecycle();
             page.EntityId = entityId;
             page.PageTypeMode = pageTypeMode;
         }
 
         MarkDirty(pageId);
-        return pageId;
+        return true;
     }
 
     public void ReleaseSlot(uint pageId, int slotIndex)
@@ -112,23 +142,48 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         ValidatePageBounds(pageId);
 
         MemoryPage page = _pages[pageId];
-        bool recycled = false;
 
         lock (_poolLock)
         {
             page.FreeSlot(slotIndex);
 
-            if (page.IsEmpty)
+            if (page.IsEmpty && !_isPageFree[pageId])
             {
                 page.EntityId = 0;
                 page.PageTypeMode = 0;
+                _isPageFree[pageId] = true;
                 _freePageStack[_freePageTop++] = pageId;
-                recycled = true;
             }
         }
 
         MarkDirty(pageId);
-        _ = recycled;
+    }
+
+    /// <summary>
+    /// Clears all active slots on a page and returns it to the free pool if not already free.
+    /// </summary>
+    public bool RecyclePage(uint pageId)
+    {
+        ThrowIfDisposed();
+        ValidatePageBounds(pageId);
+
+        lock (_poolLock)
+        {
+            if (_isPageFree[pageId])
+            {
+                return false;
+            }
+
+            MemoryPage page = _pages[pageId];
+            page.ClearAllSlots();
+            page.EntityId = 0;
+            page.PageTypeMode = 0;
+            _isPageFree[pageId] = true;
+            _freePageStack[_freePageTop++] = pageId;
+        }
+
+        MarkDirty(pageId);
+        return true;
     }
 
     public ulong GetEntityOwnerOfPage(uint pageId)
@@ -207,13 +262,9 @@ public sealed unsafe class WorldStateRegistry : IDisposable
 
     public void CommitAttribute(uint pageId, int slotIndex, AttributeTuple attribute)
     {
-        ThrowIfDisposed();
-        ValidateRoute(pageId, expectedMode: 0);
-
         Span<byte> scratchpad = stackalloc byte[MemoryPage.SlotSize];
         attribute.Serialize(scratchpad);
-        _pages[pageId].AllocateSlot(slotIndex, scratchpad);
-        MarkDirty(pageId);
+        CommitSlot(pageId, slotIndex, expectedMode: 0, scratchpad);
     }
 
     public bool TryCommitAttribute(
@@ -223,56 +274,33 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         byte expectedSlotGeneration,
         AttributeTuple attribute)
     {
-        ThrowIfDisposed();
-        ValidateRoute(pageId, expectedMode: 0);
-
-        MemoryPage page = _pages[pageId];
-        if (page.PageGeneration != expectedPageGeneration || page.GetSlotGeneration(slotIndex) != expectedSlotGeneration)
-        {
-            return false;
-        }
-
         Span<byte> scratchpad = stackalloc byte[MemoryPage.SlotSize];
         attribute.Serialize(scratchpad);
-        page.AllocateSlot(slotIndex, scratchpad);
-        MarkDirty(pageId);
-        return true;
+        return TryCommitSlot(pageId, slotIndex, expectedMode: 0, expectedPageGeneration, expectedSlotGeneration, scratchpad);
     }
 
     public AttributeTuple FetchAttribute(uint pageId, int slotIndex)
     {
-        ThrowIfDisposed();
-        ValidateFetch(pageId, slotIndex, expectedMode: 0);
-        return AttributeTuple.Deserialize(_pages[pageId].GetSlotReadOnlySpan(slotIndex));
+        return AttributeTuple.Deserialize(FetchSlotSpan(pageId, slotIndex, expectedMode: 0));
     }
 
     public bool TryFetchAttribute(uint pageId, int slotIndex, out AttributeTuple attribute)
     {
-        attribute = default;
-        if (_disposed || pageId >= (uint)_pageCount || slotIndex < 0 || slotIndex >= MemoryPage.MaxSlots)
+        if (!TryFetchSlotSpan(pageId, slotIndex, expectedMode: 0, out ReadOnlySpan<byte> slotSpan))
         {
+            attribute = default;
             return false;
         }
 
-        MemoryPage page = _pages[pageId];
-        if (page.PageTypeMode != 0 || !page.IsSlotActive(slotIndex))
-        {
-            return false;
-        }
-
-        attribute = AttributeTuple.Deserialize(page.GetSlotReadOnlySpan(slotIndex));
+        attribute = AttributeTuple.Deserialize(slotSpan);
         return true;
     }
 
     public void CommitTag(uint pageId, int slotIndex, MetadataTag tag)
     {
-        ThrowIfDisposed();
-        ValidateRoute(pageId, expectedMode: 1);
-
         Span<byte> scratchpad = stackalloc byte[MemoryPage.SlotSize];
         tag.Serialize(scratchpad);
-        _pages[pageId].AllocateSlot(slotIndex, scratchpad);
-        MarkDirty(pageId);
+        CommitSlot(pageId, slotIndex, expectedMode: 1, scratchpad);
     }
 
     public bool TryCommitTag(
@@ -282,56 +310,33 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         byte expectedSlotGeneration,
         MetadataTag tag)
     {
-        ThrowIfDisposed();
-        ValidateRoute(pageId, expectedMode: 1);
-
-        MemoryPage page = _pages[pageId];
-        if (page.PageGeneration != expectedPageGeneration || page.GetSlotGeneration(slotIndex) != expectedSlotGeneration)
-        {
-            return false;
-        }
-
         Span<byte> scratchpad = stackalloc byte[MemoryPage.SlotSize];
         tag.Serialize(scratchpad);
-        page.AllocateSlot(slotIndex, scratchpad);
-        MarkDirty(pageId);
-        return true;
+        return TryCommitSlot(pageId, slotIndex, expectedMode: 1, expectedPageGeneration, expectedSlotGeneration, scratchpad);
     }
 
     public MetadataTag FetchTag(uint pageId, int slotIndex)
     {
-        ThrowIfDisposed();
-        ValidateFetch(pageId, slotIndex, expectedMode: 1);
-        return MetadataTag.Deserialize(_pages[pageId].GetSlotReadOnlySpan(slotIndex));
+        return MetadataTag.Deserialize(FetchSlotSpan(pageId, slotIndex, expectedMode: 1));
     }
 
     public bool TryFetchTag(uint pageId, int slotIndex, out MetadataTag tag)
     {
-        tag = default;
-        if (_disposed || pageId >= (uint)_pageCount || slotIndex < 0 || slotIndex >= MemoryPage.MaxSlots)
+        if (!TryFetchSlotSpan(pageId, slotIndex, expectedMode: 1, out ReadOnlySpan<byte> slotSpan))
         {
+            tag = default;
             return false;
         }
 
-        MemoryPage page = _pages[pageId];
-        if (page.PageTypeMode != 1 || !page.IsSlotActive(slotIndex))
-        {
-            return false;
-        }
-
-        tag = MetadataTag.Deserialize(page.GetSlotReadOnlySpan(slotIndex));
+        tag = MetadataTag.Deserialize(slotSpan);
         return true;
     }
 
     public void CommitEdge(uint pageId, int slotIndex, GraphEdge edge)
     {
-        ThrowIfDisposed();
-        ValidateRoute(pageId, expectedMode: 2);
-
         Span<byte> scratchpad = stackalloc byte[MemoryPage.SlotSize];
         edge.Serialize(scratchpad);
-        _pages[pageId].AllocateSlot(slotIndex, scratchpad);
-        MarkDirty(pageId);
+        CommitSlot(pageId, slotIndex, expectedMode: 2, scratchpad);
     }
 
     public bool TryCommitEdge(
@@ -341,44 +346,86 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         byte expectedSlotGeneration,
         GraphEdge edge)
     {
-        ThrowIfDisposed();
-        ValidateRoute(pageId, expectedMode: 2);
-
-        MemoryPage page = _pages[pageId];
-        if (page.PageGeneration != expectedPageGeneration || page.GetSlotGeneration(slotIndex) != expectedSlotGeneration)
-        {
-            return false;
-        }
-
         Span<byte> scratchpad = stackalloc byte[MemoryPage.SlotSize];
         edge.Serialize(scratchpad);
-        page.AllocateSlot(slotIndex, scratchpad);
-        MarkDirty(pageId);
-        return true;
+        return TryCommitSlot(pageId, slotIndex, expectedMode: 2, expectedPageGeneration, expectedSlotGeneration, scratchpad);
     }
 
     public GraphEdge FetchEdge(uint pageId, int slotIndex)
     {
-        ThrowIfDisposed();
-        ValidateFetch(pageId, slotIndex, expectedMode: 2);
-        return GraphEdge.Deserialize(_pages[pageId].GetSlotReadOnlySpan(slotIndex));
+        return GraphEdge.Deserialize(FetchSlotSpan(pageId, slotIndex, expectedMode: 2));
     }
 
     public bool TryFetchEdge(uint pageId, int slotIndex, out GraphEdge edge)
     {
-        edge = default;
+        if (!TryFetchSlotSpan(pageId, slotIndex, expectedMode: 2, out ReadOnlySpan<byte> slotSpan))
+        {
+            edge = default;
+            return false;
+        }
+
+        edge = GraphEdge.Deserialize(slotSpan);
+        return true;
+    }
+
+    private void CommitSlot(uint pageId, int slotIndex, byte expectedMode, ReadOnlySpan<byte> payload)
+    {
+        ThrowIfDisposed();
+        ValidateRoute(pageId, expectedMode);
+
+        _pages[pageId].AllocateSlot(slotIndex, payload);
+        MarkDirty(pageId);
+    }
+
+    private bool TryCommitSlot(
+        uint pageId,
+        int slotIndex,
+        byte expectedMode,
+        ushort expectedPageGeneration,
+        byte expectedSlotGeneration,
+        ReadOnlySpan<byte> payload)
+    {
+        ThrowIfDisposed();
+        ValidateRoute(pageId, expectedMode);
+
+        lock (_poolLock)
+        {
+            MemoryPage page = _pages[pageId];
+            if (page.PageGeneration != expectedPageGeneration || page.GetSlotGeneration(slotIndex) != expectedSlotGeneration)
+            {
+                return false;
+            }
+
+            page.AllocateSlot(slotIndex, payload);
+        }
+
+        MarkDirty(pageId);
+        return true;
+    }
+
+    private ReadOnlySpan<byte> FetchSlotSpan(uint pageId, int slotIndex, byte expectedMode)
+    {
+        ThrowIfDisposed();
+        ValidateFetch(pageId, slotIndex, expectedMode);
+        return _pages[pageId].GetSlotReadOnlySpan(slotIndex);
+    }
+
+    private bool TryFetchSlotSpan(uint pageId, int slotIndex, byte expectedMode, out ReadOnlySpan<byte> slotSpan)
+    {
         if (_disposed || pageId >= (uint)_pageCount || slotIndex < 0 || slotIndex >= MemoryPage.MaxSlots)
         {
+            slotSpan = default;
             return false;
         }
 
         MemoryPage page = _pages[pageId];
-        if (page.PageTypeMode != 2 || !page.IsSlotActive(slotIndex))
+        if (page.PageTypeMode != expectedMode || !page.IsSlotActive(slotIndex))
         {
+            slotSpan = default;
             return false;
         }
 
-        edge = GraphEdge.Deserialize(page.GetSlotReadOnlySpan(slotIndex));
+        slotSpan = page.GetSlotReadOnlySpan(slotIndex);
         return true;
     }
 
@@ -418,6 +465,26 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         }
     }
 
+    internal void RebuildFreePoolFromPages()
+    {
+        ThrowIfDisposed();
+
+        lock (_poolLock)
+        {
+            _freePageTop = 0;
+            for (int i = _pageCount - 1; i >= 0; i--)
+            {
+                MemoryPage page = _pages[i];
+                bool isFree = page.IsEmpty && page.EntityId == 0;
+                _isPageFree[i] = isFree;
+                if (isFree)
+                {
+                    _freePageStack[_freePageTop++] = (uint)i;
+                }
+            }
+        }
+    }
+
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -431,9 +498,6 @@ public sealed unsafe class WorldStateRegistry : IDisposable
         }
 
         _disposed = true;
-        if (_slabPtr != null)
-        {
-            NativeMemory.Free(_slabPtr);
-        }
+        _slab.Dispose();
     }
 }

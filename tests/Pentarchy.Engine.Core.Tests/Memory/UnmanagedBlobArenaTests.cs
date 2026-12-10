@@ -164,4 +164,27 @@ public class UnmanagedBlobArenaTests
 
         Assert.Throws<ArgumentException>(() => arena.Allocate(largePath));
     }
+
+    [Fact]
+    public void TryMethods_Should_AllocateCopyOutAndFreeWithoutThrowing()
+    {
+        using var arena = new UnmanagedBlobArena(blockSize: 64, blockCount: 1);
+        Assert.True(arena.IsCacheLineAligned);
+
+        byte[] payload = Encoding.UTF8.GetBytes("Safe copy-out payload");
+        Assert.True(arena.TryAllocate(payload, out BlobHandle handle));
+        Assert.False(arena.TryAllocate(payload, out _)); // Exhausted
+
+        Span<byte> smallDest = stackalloc byte[4];
+        Assert.False(arena.TryRead(handle, smallDest, out _));
+
+        Span<byte> dest = stackalloc byte[64];
+        Assert.True(arena.TryRead(handle, dest, out int bytesWritten));
+        Assert.Equal(payload.Length, bytesWritten);
+        Assert.Equal(payload, dest.Slice(0, bytesWritten).ToArray());
+
+        Assert.True(arena.TryFree(handle));
+        Assert.False(arena.TryFree(handle)); // Stale handle
+        Assert.False(arena.TryRead(handle, dest, out _));
+    }
 }

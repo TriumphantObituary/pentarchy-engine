@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.InteropServices;
 
 namespace Pentarchy.Engine.Core.Memory;
@@ -11,16 +12,20 @@ namespace Pentarchy.Engine.Core.Memory;
 public sealed unsafe class MemoryPage : IDisposable
 {
     public const int PageSize = 1024;
+    public const int CacheLineSize = 64;
     public const int HeaderSize = 64;
     public const int SlotSize = 32;
     public const int MaxSlots = (PageSize - HeaderSize) / SlotSize; // 30 contiguous slots
+    public const uint ValidSlotMask = (1U << MaxSlots) - 1;
 
     private const int GenerationTableOffset = 20;   // Bytes 20..49: 30 x 1-byte slot ABA counters
     private const int PageGenerationOffset = 50;  // Bytes 50..51: ushort page recycle epoch
 
+    private readonly AlignedNativeSlab? _ownedSlab;
     private readonly byte* _ptr;
-    private readonly bool _ownsMemory;
     private bool _disposed;
+
+    public bool IsCacheLineAligned => !_disposed && _ptr != null && ((nuint)_ptr & ((nuint)CacheLineSize - 1)) == 0;
 
     public Span<byte> BufferSpan
     {
@@ -90,8 +95,8 @@ public sealed unsafe class MemoryPage : IDisposable
 
     public MemoryPage(uint pageId, ulong entityId, byte pageTypeMode = 0)
     {
-        _ptr = (byte*)NativeMemory.AllocZeroed(PageSize);
-        _ownsMemory = true;
+        _ownedSlab = new AlignedNativeSlab(PageSize, CacheLineSize);
+        _ptr = _ownedSlab.Pointer;
         PageId = pageId;
         EntityId = entityId;
         PageTypeMode = pageTypeMode;
@@ -105,8 +110,8 @@ public sealed unsafe class MemoryPage : IDisposable
             throw new ArgumentNullException(nameof(externalPagePtr));
         }
 
+        _ownedSlab = null;
         _ptr = externalPagePtr;
-        _ownsMemory = false;
         PageId = pageId;
         EntityId = entityId;
         PageTypeMode = pageTypeMode;
@@ -151,6 +156,46 @@ public sealed unsafe class MemoryPage : IDisposable
             Span<byte> span = BufferSpan;
             span[GenerationTableOffset + slotIndex]++;
         }
+    }
+
+    /// <summary>
+    /// Finds the lowest-indexed vacant slot in O(1) using hardware bit-scan.
+    /// </summary>
+    public bool TryFindFreeSlot(out int slotIndex)
+    {
+        uint freeMask = (~AllocationMask) & ValidSlotMask;
+        if (freeMask == 0)
+        {
+            slotIndex = -1;
+            return false;
+        }
+
+        slotIndex = BitOperations.TrailingZeroCount(freeMask);
+        return true;
+    }
+
+    /// <summary>
+    /// Clears all active slots on this page, zeroing payloads and bumping their slot generations.
+    /// </summary>
+    public void ClearAllSlots()
+    {
+        uint active = AllocationMask & ValidSlotMask;
+        if (active == 0)
+        {
+            return;
+        }
+
+        Span<byte> span = BufferSpan;
+        while (active != 0)
+        {
+            int slotIndex = BitOperations.TrailingZeroCount(active);
+            int targetOffset = HeaderSize + (slotIndex * SlotSize);
+            span.Slice(targetOffset, SlotSize).Clear();
+            span[GenerationTableOffset + slotIndex]++;
+            active &= active - 1;
+        }
+
+        AllocationMask = 0;
     }
 
     internal void AdvancePageGenerationOnRecycle()
@@ -213,10 +258,7 @@ public sealed unsafe class MemoryPage : IDisposable
         }
 
         _disposed = true;
-        if (_ownsMemory && _ptr != null)
-        {
-            NativeMemory.Free(_ptr);
-        }
+        _ownedSlab?.Dispose();
     }
 
     private void ValidateSlotIndex(int slotIndex)
