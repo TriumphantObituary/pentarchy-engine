@@ -8,7 +8,7 @@ namespace Pentarchy.Engine.Core.Memory;
 /// Guarantees 64-byte alignment, zero-initialization on allocation, and
 /// explicit zero-clearing prior to release on disposal.
 /// </summary>
-internal sealed unsafe class AlignedNativeSlab : IDisposable
+public sealed unsafe class AlignedNativeSlab : IDisposable
 {
     public const nuint CacheLineSize = 64;
 
@@ -16,7 +16,7 @@ internal sealed unsafe class AlignedNativeSlab : IDisposable
     private readonly nuint _byteLength;
     private bool _disposed;
 
-    public byte* Pointer
+    internal byte* Pointer
     {
         get
         {

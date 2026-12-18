@@ -9,10 +9,15 @@
     <Project Path="src/Diagnostics/Pentarchy.Engine.Diagnostics/Pentarchy.Engine.Diagnostics.csproj" />
   </Folder>
   <Folder Name="/src/Engine/">
+    <Project Path="src/Engine/Pentarchy.Engine.Abstractions/Pentarchy.Engine.Abstractions.csproj" />
     <Project Path="src/Engine/Pentarchy.Engine.Core/Pentarchy.Engine.Core.csproj" />
     <Project Path="src/Engine/Pentarchy.Engine.Kernel/Pentarchy.Engine.Kernel.csproj" />
   </Folder>
+  <Folder Name="/modules/">
+    <Project Path="modules/Pentarchy.Modules.SampleCombat/Pentarchy.Modules.SampleCombat.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Pentarchy.Engine.Core.Tests/Pentarchy.Engine.Core.Tests.csproj" />
+    <Project Path="tests/Pentarchy.Engine.Kernel.Tests/Pentarchy.Engine.Kernel.Tests.csproj" />
   </Folder>
 </Solution>

@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <ProjectReference Include="..\Pentarchy.Engine.Abstractions\Pentarchy.Engine.Abstractions.csproj" />
     <ProjectReference Include="..\Pentarchy.Engine.Core\Pentarchy.Engine.Core.csproj" />
     <ProjectReference Include="..\..\Diagnostics\Pentarchy.Engine.Diagnostics\Pentarchy.Engine.Diagnostics.csproj" />
   </ItemGroup>

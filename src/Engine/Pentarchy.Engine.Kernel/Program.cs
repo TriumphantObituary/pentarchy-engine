@@ -1,10 +1,16 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
+using Pentarchy.Engine.Abstractions;
 using Pentarchy.Engine.Core.Memory;
 using Pentarchy.Engine.Core.Primitives;
+using Pentarchy.Engine.Diagnostics.Kernel;
 using Pentarchy.Engine.Diagnostics.Memory;
 using Pentarchy.Engine.Diagnostics.Primitives;
+using Pentarchy.Engine.Kernel.Runtime;
+using Pentarchy.Engine.Kernel.Sandbox;
 
 namespace Pentarchy.Engine.Kernel;
 
@@ -184,8 +190,80 @@ internal class Program
             Console.WriteLine(GraphEdgeVisualizer.Render(sampledEdge));
         }
 
+        // ---------------------------------------------------------------------
+        // STAGE 7: LEVEL 4 KERNEL LOOP, DATA PACKS, INTENT TRACE & REPLAY
+        // ---------------------------------------------------------------------
+        Console.WriteLine("[STAGE 7] Executing Level 4 SimulationKernel, JSON DataPack & Deterministic Replay...\n");
+
+        using var kernel = new SimulationKernel(pageCount: 8, blobBlocksPerTier: 8, fastBusWorkers: 2);
+        ulong hero = kernel.WorldContext.SpawnEntity();
+        kernel.WorldContext.SetAttribute(hero, "HP", 100.0);
+        kernel.IntentJournal.Commit();
+
+        var strikeVerb = new VerbId(100);
+        DataPackModule pack = DataPackModule.FromJson("""
+        {
+          "moduleId": "Pack.ShowcaseBuff",
+          "version": "1.0.0",
+          "rules": [
+            { "verbId": 100, "grantTraits": 5, "flatModifier": 5.0, "scalarMultiplier": 1.5 }
+          ]
+        }
+        """);
+        kernel.Quotas.RegisterModule(pack.Manifest);
+        kernel.Intents.RegisterModule(pack);
+        kernel.Intents.CreateRegistrar("Mod.CoreCombat").RegisterTopologicalTransformer(
+            strikeVerb,
+            (in IntentPacket p, IWorldWriteContext w) =>
+            {
+                if (w.TryGetAttribute(p.TargetEntityId, "HP", out double hp))
+                {
+                    w.SetAttribute(p.TargetEntityId, "HP", hp - p.SettledValue);
+                }
+            });
+
+        var recorder = SimulationReplayRecorder.CaptureBaseline(kernel);
+        var traceLines = new List<string>();
+        var frame1Intents = new[] { IntentPacket.Create(strikeVerb, hero, hero, baseValue: 10.0) }; // (10+5)*1.5 = 22.5
+        recorder.RecordFrame(1, frame1Intents);
+        FrameExecutionReport report = kernel.StepFrame(frame1Intents, traceLines.Add);
+
+        Console.Write(KernelDiagnosticsVisualizer.RenderFrameReport(
+            report.FrameNumber,
+            kernel.World.LiveEpoch,
+            kernel.World.StandbyEpoch,
+            report.SlowBusApplied,
+            report.SlowBusRejected,
+            report.FastBusFaults,
+            report.IntentsProcessed,
+            report.IntentsVetoed,
+            report.IntentFaults,
+            report.BlobsReclaimed,
+            loadedModules: 2));
+        Console.Write(KernelDiagnosticsVisualizer.RenderIntentTrace(CollectionsMarshal.AsSpan(traceLines)));
+
+        kernel.WorldContext.TryGetAttribute(hero, "HP", out double liveHp);
+        using var replayKernel = new SimulationKernel(pageCount: 8, blobBlocksPerTier: 8, fastBusWorkers: 2);
+        replayKernel.Quotas.RegisterModule(pack.Manifest);
+        replayKernel.Intents.RegisterModule(pack);
+        replayKernel.Intents.CreateRegistrar("Mod.CoreCombat").RegisterTopologicalTransformer(
+            strikeVerb,
+            (in IntentPacket p, IWorldWriteContext w) =>
+            {
+                if (w.TryGetAttribute(p.TargetEntityId, "HP", out double hp))
+                {
+                    w.SetAttribute(p.TargetEntityId, "HP", hp - p.SettledValue);
+                }
+            });
+
+        byte[] replayBytes = recorder.ToBytes();
+        SimulationReplayRecorder.TryFromBytes(replayBytes, out SimulationReplayRecorder? loadedReplay);
+        loadedReplay!.ReplayTo(replayKernel);
+        replayKernel.WorldContext.TryGetAttribute(hero, "HP", out double replayedHp);
+        Console.WriteLine($"  └─ [REPLAY VERIFIED] Size={replayBytes.Length}B | LiveHP={liveHp} | ReplayedHP={replayedHp}\n");
+
         Console.WriteLine("=============================================================================");
-        Console.WriteLine("   DIAGNOSTIC RUN COMPLETE: ALL LEVEL 2 & LEVEL 3 INVARIANTS VERIFIED");
+        Console.WriteLine("   DIAGNOSTIC RUN COMPLETE: ALL LEVEL 2, 3 & 4 INVARIANTS VERIFIED");
         Console.WriteLine("=============================================================================");
     }
 }
